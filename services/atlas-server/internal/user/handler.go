@@ -25,6 +25,25 @@ func NewHandler(cfg config.Config, authH *auth.Handler, users store.UserStore, d
 	return &Handler{cfg: cfg, auth: authH, users: users, data: data, up: up}
 }
 
+// FeatureMask is GET /v1/feature-mask. Failures that are not auth return 0.
+func (h *Handler) FeatureMask(w http.ResponseWriter, r *http.Request) {
+	userID, _, ok := h.auth.ParseBearerUser(r)
+	if !ok || userID == "" {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "unauthorized"})
+		return
+	}
+	mask := 0
+	if h.users != nil {
+		if n, err := h.users.FeatureMask(userID); err == nil && n >= 0 && n <= 65535 {
+			mask = n
+		}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]int{"featureMask": mask})
+}
+
 // GetUser prefers cached real user payload, else builds a local one.
 func (h *Handler) GetUser(w http.ResponseWriter, r *http.Request) {
 	userID, email, ok := h.auth.ParseBearerUser(r)

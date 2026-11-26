@@ -23,14 +23,26 @@ CREATE TABLE IF NOT EXISTS users (
     last_name       VARCHAR(128)  NOT NULL DEFAULT '',
     principal_type  VARCHAR(32)   NOT NULL DEFAULT 'User',
     principal_id    VARCHAR(64)   NOT NULL COMMENT 'Usually same as user_id',
-    machine_code    VARCHAR(32)   NULL     COMMENT 'Per-user code for device approval, e.g. ABCD-EFGH',
-    created_at      TIMESTAMP     NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    machine_code      VARCHAR(32)   NULL     COMMENT 'Per-user code for device approval, e.g. ABCD-EFGH',
+    feature_group_id  VARCHAR(64)   NULL     COMMENT 'feature_groups.group_id; NULL means mask 0',
+    created_at        TIMESTAMP     NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at      TIMESTAMP     NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
 
     PRIMARY KEY (user_id),
     UNIQUE KEY uk_users_email (email),
     UNIQUE KEY uk_users_machine_code (machine_code),
-    KEY idx_users_machine_code (machine_code)
+    KEY idx_users_machine_code (machine_code),
+    KEY idx_users_feature_group (feature_group_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- feature_groups: one desktop feature mask per group. Users pick at most one.
+CREATE TABLE IF NOT EXISTS feature_groups (
+    group_id      VARCHAR(64)  NOT NULL,
+    name          VARCHAR(128) NOT NULL,
+    feature_mask  SMALLINT UNSIGNED NOT NULL DEFAULT 0 COMMENT 'Bits from the right: 1 fleet, 2 wiki, 4 remote, 8 agent CLI',
+    created_at    TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (group_id),
+    UNIQUE KEY uk_feature_groups_name (name)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- ---------------------------------------------------------------------------

@@ -9,6 +9,15 @@
 
 发布：`https://gitlab.imyai.cn/zhangyufeng/atlas-plugins.git`。用户级安装在 `~/.atlas/installed-plugins`，须 `[plugins].enabled`。记法见 [README](./README.md)。
 
+## 2026-11
+
+### 2026-11-25 — 新增 `open-code-review` 插件（Delegation 模式）
+
+- **状态**：已落地
+- 在 `services/atlas-plugins/plugins/open-code-review` 新增独立插件并在 `.grok-plugin/marketplace.json` 登记，提供 `/open-code-review-delegate` 技能（复用 Atlas 宿主模型，无需单独配置 OCR API Key）。
+- 随包提供跨平台包装脚本 `scripts/run-ocr.ps1` / `run-ocr.sh` 与锁定版本 `scripts/ocr-version.txt`（初始 `v1.14.3`）：首次调用时按 OS/Arch 优先从内网 `atlas-server`（`/atlas/tools/ocr/{version}/`）下载并回退 GitHub Releases，SHA-256 校验后缓存至 `${GROK_PLUGIN_DATA}/bin/`，卸载插件自动清理。
+- 与 [atlas-server](./atlas-server.md) 的 `/atlas/tools/*` 静态托管配套；完整发布与上线步骤见 [atlas-插件发布手册.md](../atlas-插件发布手册.md)。
+
 ## 2026-09
 
 ### 2026-09-02 — 建立本变更记录

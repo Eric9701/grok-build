@@ -21,6 +21,7 @@ import (
 	"github.com/atlas-build/atlas-server/internal/skills"
 	"github.com/atlas-build/atlas-server/internal/store"
 	"github.com/atlas-build/atlas-server/internal/telemetry"
+	"github.com/atlas-build/atlas-server/internal/tools"
 	"github.com/atlas-build/atlas-server/internal/upstream"
 	"github.com/atlas-build/atlas-server/internal/user"
 	"github.com/go-chi/chi/v5"
@@ -45,6 +46,7 @@ func New(cfg config.Config, st store.Store, users store.UserStore, pages Pages) 
 	releases.EnsureDir(cfg.ReleasesDir)
 	releasesH := releases.NewHandler(cfg.ReleasesDir)
 	desktopH := desktop.NewHandler(cfg.ReleasesDir)
+	toolsH := tools.NewHandler(cfg.ReleasesDir)
 
 	accountH := account.NewHandler(cfg, users, pages.Login)
 	authH := auth.NewHandler(cfg, st, users, accountH, pages.Device)
@@ -107,6 +109,10 @@ func New(cfg config.Config, st store.Store, users store.UserStore, pages Pages) 
 		r.Get("/desktop/{channel}/{name}", desktopH.ServeHTTP)
 		r.Head("/desktop/{channel}/{name}", desktopH.ServeHTTP)
 
+		// Versioned third-party CLI tools (e.g. /atlas/tools/ocr/v1.14.3/...).
+		r.Get("/tools/{tool}/{version}/{name}", toolsH.ServeHTTP)
+		r.Head("/tools/{tool}/{version}/{name}", toolsH.ServeHTTP)
+
 		// Web account login (required before device-code approval).
 		r.Get("/login", accountH.LoginPage)
 		r.Post("/login", accountH.LoginPage)
@@ -141,6 +147,7 @@ func New(cfg config.Config, st store.Store, users store.UserStore, pages Pages) 
 
 		r.Route("/v1", func(r chi.Router) {
 			r.Get("/user", userH.GetUser)
+			r.Get("/feature-mask", userH.FeatureMask)
 			r.Get("/settings", settingsH.GetSettings)
 			r.Get("/models", inferenceH.ListModels)
 			r.Post("/responses", inferenceH.Responses)

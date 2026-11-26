@@ -104,6 +104,7 @@ func (s saveFailStore) SaveRefresh(store.RefreshRecord) error {
 
 type memUsers struct {
 	byEmail map[string]*store.User
+	masks   map[string]int
 }
 
 func (m *memUsers) Migrate() error              { return nil }
@@ -137,6 +138,12 @@ func (m *memUsers) GetUserByID(id string) (*store.User, error) {
 		}
 	}
 	return nil, store.ErrUserNotFound
+}
+func (m *memUsers) FeatureMask(id string) (int, error) {
+	if m.masks == nil {
+		return 0, nil
+	}
+	return m.masks[id], nil
 }
 
 func passwordHandler(t *testing.T, email, password, machine string) *Handler {

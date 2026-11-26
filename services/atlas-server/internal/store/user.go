@@ -78,4 +78,7 @@ type UserStore interface {
 	CreateSession(userID string, ttl time.Duration) (token string, err error)
 	GetUserBySession(token string) (*User, error)
 	DeleteSession(token string) error
+
+	// FeatureMask is the user's permission-group mask (0 when unassigned or missing).
+	FeatureMask(userID string) (int, error)
 }

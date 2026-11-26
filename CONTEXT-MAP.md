@@ -9,6 +9,7 @@
 - [产品变更记录](./docs/changelog/README.md) — atlas-cli / atlas-plugin / grok-build-vscode / jetbrains-cc-gui / atlas-server
 - [atlas-runtime 安装与使用手册](./docs/atlas-runtime-安装手册.md) — CLI、VS Code 扩展与基础命令
 - [Atlas 编译手册](./docs/atlas-编译手册.md) — Windows / Linux musl / macOS
+- [Atlas 插件发布手册](./docs/atlas-插件发布手册.md) — marketplace 发布、含跨平台二进制的插件托管与客户端安装更新
 - [Atlas Relay Demo](./services/atlas-relay-demo/CONTEXT.md) — 出站中继里 Agent / Client / 身份 的用法
 - [Bot-Relay 协议](./docs/bot-relay-协议.md) — Grok Bot ↔ Computer Hub 的 `bot.*`；不是 CLI `--grok-ws-url`
 

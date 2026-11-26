@@ -154,6 +154,7 @@ Probe / real-API response files are read from **`<cwd>/download`** by default
 
 CLI update artifacts are served from **`<cwd>/releases`** (`ATLAS_RELEASES_DIR`
 or `[data] releases_dir`). Full guide: **[docs/CLI-发布.md](docs/CLI-发布.md)**.
+AtlasBuddy desktop packages: **[docs/Desktop-发布.md](docs/Desktop-发布.md)**.
 
 Remote settings field reference: **[docs/settings.md](docs/settings.md)**
 (`GET /atlas/v1/settings` / `download/probe_settings.json`).

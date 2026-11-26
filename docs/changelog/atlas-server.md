@@ -4,6 +4,18 @@
 
 ## 2026-11
 
+### 2026-11-25 — 第三方工具二进制静态托管（`/atlas/tools/*`）
+
+- **状态**：已落地
+- 新增 `internal/tools` 与路由 `GET/HEAD /atlas/tools/{tool}/{version}/{name}`，复用 `releases_dir/tools/{tool}/{version}/`（不入 Git，免重启即时生效）。
+- 新增同步脚本 `scripts/sync-ocr-binaries.ps1` / `.sh` 与文档 [Tools-发布.md](../../services/atlas-server/docs/Tools-发布.md)，用于内网托管 `alibaba/open-code-review` 多平台二进制及 `sha256sum.txt`。
+- 与 [atlas-plugin](./atlas-plugin.md) 的 `open-code-review` 插件配套。
+
+### 2026-11-12 — Desktop 发布文档
+
+- **状态**：文档
+- 新增 [Desktop-发布.md](../../services/atlas-server/docs/Desktop-发布.md)：按 0.2.46 写 Windows `*-setup.exe`、macOS Apple Silicon 与 Intel 的 `publish-desktop.ps1` 命令。CLI 发布文档的 Desktop 一节改为指向该文。
+
 ### 2026-11-09 — 关闭网页自助注册
 
 - **状态**：已落地

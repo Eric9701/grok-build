@@ -8,6 +8,8 @@ import (
 	"strings"
 	"time"
 
+	_ "github.com/go-sql-driver/mysql"
+
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -52,6 +54,7 @@ func (m *MySQLStore) Migrate() error {
 			principal_type VARCHAR(32) NOT NULL DEFAULT 'User',
 			principal_id VARCHAR(64) NOT NULL,
 			machine_code VARCHAR(32) NULL UNIQUE,
+			feature_group_id VARCHAR(64) NULL,
 			created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
 			updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
 			INDEX idx_users_machine_code (machine_code)
@@ -157,7 +160,69 @@ func (m *MySQLStore) Migrate() error {
 	if err := m.migrateRefreshTokens(); err != nil {
 		return fmt.Errorf("migrate: %w", err)
 	}
+	if err := m.migrateFeatureGroups(); err != nil {
+		return fmt.Errorf("migrate: %w", err)
+	}
 	return nil
+}
+
+// migrateFeatureGroups adds the permission-group table and the user pointer.
+// Existing users stay unassigned. A missing group reads as mask 0.
+func (m *MySQLStore) migrateFeatureGroups() error {
+	collation, err := m.usersCollation()
+	if err != nil {
+		return err
+	}
+	create := fmt.Sprintf(`CREATE TABLE IF NOT EXISTS feature_groups (
+			group_id VARCHAR(64) NOT NULL,
+			name VARCHAR(128) NOT NULL,
+			feature_mask SMALLINT UNSIGNED NOT NULL DEFAULT 0,
+			created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			PRIMARY KEY (group_id),
+			UNIQUE KEY uk_feature_groups_name (name)
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=%s`, collation)
+	if _, err := m.db.Exec(create); err != nil {
+		return err
+	}
+	_, err = m.db.Exec(`ALTER TABLE users ADD COLUMN feature_group_id VARCHAR(64) NULL`)
+	if err != nil {
+		msg := strings.ToLower(err.Error())
+		if !strings.Contains(msg, "duplicate column") && !strings.Contains(msg, "1060") {
+			return err
+		}
+	}
+	_, err = m.db.Exec(`CREATE INDEX idx_users_feature_group ON users (feature_group_id)`)
+	if err != nil {
+		msg := strings.ToLower(err.Error())
+		if !strings.Contains(msg, "duplicate key name") && !strings.Contains(msg, "1061") {
+			return err
+		}
+	}
+	return nil
+}
+
+// FeatureMask is the caller's permission-group mask. Missing user, group, or column is 0.
+func (m *MySQLStore) FeatureMask(userID string) (int, error) {
+	var mask int
+	err := m.db.QueryRow(
+		`SELECT COALESCE(g.feature_mask, 0)
+		 FROM users u
+		 LEFT JOIN feature_groups g ON g.group_id = u.feature_group_id
+		 WHERE u.user_id = ?`, userID).Scan(&mask)
+	if err == sql.ErrNoRows {
+		return 0, nil
+	}
+	if err != nil {
+		msg := strings.ToLower(err.Error())
+		if strings.Contains(msg, "unknown column") || strings.Contains(msg, "doesn't exist") || strings.Contains(msg, "1146") || strings.Contains(msg, "1054") {
+			return 0, nil
+		}
+		return 0, err
+	}
+	if mask < 0 || mask > 65535 {
+		return 0, nil
+	}
+	return mask, nil
 }
 
 func (m *MySQLStore) migrateTaskReportClientVersion() error {
