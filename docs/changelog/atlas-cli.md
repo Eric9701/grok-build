@@ -2,6 +2,23 @@
 
 可执行文件 `atlas` / `atlas.exe`（crate 仍是 `xai-grok-pager-bin`）。家目录 **Atlas Home**（`~/.atlas`）。记法见 [README](./README.md)。
 
+## 2026-12
+
+### 2026-12-10 — Windows 终端脱离 Tokio blocking 池与 `search_replace` 中文全角标点匹配
+
+- **状态**：已落地
+- **问题来源**：Atlas Issue `T-27`、`T-30`
+- Windows `LocalTerminalBackend` 的子进程退出监听改用带退出事件的轻量独立 OS 线程，stdout/stderr 轮询与退后排空（`spawn_detached_drain` / `drain_remaining_output`）改用 Win32 `PeekNamedPipe` + `ReadFile` 非阻塞轮询，不再占用或泄漏会话 16 线程 `spawn_blocking` 池。
+- `poll_process` 优先执行 `try_wait()` 回收已退出子进程，再判断前台 15s 自动转后台与超时，避免已退出命令误报 `auto_backgrounded`。
+- 工具分发阶段对无路径参数批次（如 `get_command_or_subagent_output`、`run_terminal_command`）跳过 `spawn_blocking` 路径锁解析。
+- `search_replace` 的 `CONFUSABLE_MAP` 新增常用中文全角标点（`，：；！？（）`）并默认开启 `unicode_normalized_fallback`（仍保持精确匹配优先、歧义失败关闭）；`build_nearest_match_hint` 增加归一化与按标点切分多锚点打分，中文无空格行未命中时也能给出最近行提示。
+
+### 2026-12-09 — 工具说明纠正终端搜源码
+
+- **状态**：已落地
+- grep 说明写明模式按 UTF-8 字节匹配：非 ASCII 对不上 GBK 内容，文件仍会搜索，ASCII 仍能命中。不要为此写解码脚本，也不要在终端里再跑 `rg`。搜索参数和空结果文案未改。
+- Windows PowerShell 的终端说明禁止用 `Select-String`、`Get-Content` 或 `rg` 搜索、读取源码。内容搜索用 grep，已知文件用 `read_file` 一次读完相关区间，同一次搜索不要跑两遍。Unix 说明不变。
+
 ## 2026-11
 
 ### 2026-11-11 — 多行粘贴以剪贴板为准

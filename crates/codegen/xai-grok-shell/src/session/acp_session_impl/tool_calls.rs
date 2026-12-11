@@ -671,18 +671,22 @@ impl SessionActor {
                 })
                 .collect()
         };
-        let lock_cwd = dispatch_cwd.clone();
-        let lock_paths = tokio::task::spawn_blocking(move || {
-            lock_args
-                .iter()
-                .map(|args| lock_path_for_args(args, &lock_cwd))
-                .collect::<Vec<_>>()
-        })
-        .await
-        .unwrap_or_else(|error| {
-            tracing::warn!(%error, "file-lock path resolution failed");
+        let lock_paths = if lock_args.iter().any(has_lock_path_arg) {
+            let lock_cwd = dispatch_cwd.clone();
+            tokio::task::spawn_blocking(move || {
+                lock_args
+                    .iter()
+                    .map(|args| lock_path_for_args(args, &lock_cwd))
+                    .collect::<Vec<_>>()
+            })
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "file-lock path resolution failed");
+                vec![None; approved.len()]
+            })
+        } else {
             vec![None; approved.len()]
-        });
+        };
         let write_paths: std::collections::HashSet<_> = approved
             .iter()
             .zip(&lock_paths)

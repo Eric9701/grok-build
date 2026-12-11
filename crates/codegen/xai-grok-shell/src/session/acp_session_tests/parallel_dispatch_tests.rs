@@ -662,3 +662,30 @@ fn test_skill_discovery_deferred_during_parallel_batch() {
         matches!(at(&conversation, 5), ConversationItem::User(u) if u.synthetic_reason == SyntheticReason::SystemReminder)
     );
 }
+
+#[test]
+fn has_lock_path_arg_matches_lock_path_for_args_contract() {
+    assert!(has_lock_path_arg(&serde_json::json!({
+        "file_path": "src/main.rs"
+    })));
+    assert!(has_lock_path_arg(&serde_json::json!({
+        "path": "src/lib.rs"
+    })));
+    assert!(has_lock_path_arg(&serde_json::json!({
+        "target_file": "README.md"
+    })));
+    assert!(!has_lock_path_arg(&serde_json::json!({
+        "task_id": "tool_abc123",
+        "block": true
+    })));
+    assert!(!has_lock_path_arg(&serde_json::json!({
+        "command": "npm test"
+    })));
+    assert!(!has_lock_path_arg(&serde_json::json!({
+        "target_directory": "src"
+    })));
+    assert!(!has_lock_path_arg(&serde_json::json!({
+        "file_path": 123
+    })));
+    assert!(!has_lock_path_arg(&serde_json::json!(null)));
+}

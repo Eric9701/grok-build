@@ -243,7 +243,8 @@ impl crate::types::tool_metadata::ToolMetadata for GrepTool {
 - Pass ${{ params.search.pattern }} as a raw regex string — no surrounding quotes.
 - Respects .gitignore unless you pass a broad glob like '--glob *'.
 - Only filter by '${{ params.search.type }}' or '${{ params.search.glob }}' when you are sure of the file type; import paths may not match source file types (.js vs .ts).
-- Output is ripgrep-style: ':' marks match lines, '-' marks context lines, grouped by file. Large results are capped and report "at least" counts."#
+- Output is ripgrep-style: ':' marks match lines, '-' marks context lines, grouped by file. Large results are capped and report "at least" counts.
+- Patterns are matched as UTF-8 bytes. A non-ASCII pattern does not match GBK file bytes, but the file is still searched and ASCII text in it still matches. Do not write a GBK decoder for this, and do not run rg in the shell."#
     }
 }
 
@@ -1726,6 +1727,10 @@ mod tests {
         assert!(
             rendered.contains("'filetype'") && rendered.contains("'include'"),
             "renamed search params must appear:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("matched as UTF-8 bytes"),
+            "UTF-8 match note must stay in the grep description:\n{rendered}"
         );
         assert!(
             !rendered.contains("'type'") && !rendered.contains("'glob'"),

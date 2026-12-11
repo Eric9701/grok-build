@@ -71,11 +71,21 @@ fn str_arg<'a>(args: &'a serde_json::Value, keys: &[&str]) -> Option<&'a str> {
     keys.iter().find_map(|k| args.get(*k)?.as_str())
 }
 
+const LOCK_PATH_ARG_KEYS: &[&str] = &["file_path", "path", "target_file"];
+
+/// Fast non-blocking check for whether `args` contains any path argument that
+/// `lock_path_for_args` would resolve. Lets `execute_tool_calls` skip
+/// `spawn_blocking` entirely for pathless batches (e.g. `run_terminal_command`,
+/// `get_command_or_subagent_output`).
+pub(super) fn has_lock_path_arg(args: &serde_json::Value) -> bool {
+    str_arg(args, LOCK_PATH_ARG_KEYS).is_some()
+}
+
 /// Extract the workspace path that a tool call targets, to serialize concurrent same-file edits inside `execute_tool_calls`.
 /// `file_path`: grok_build (`search_replace`), opencode (`EditTool`, `WriteTool`, `ReadTool`), codex (`read_file`).
 /// `target_directory` is deliberately omitted: a directory listing isn't an edit and must not share a file lock.
 pub(super) fn lock_path_for_args(args: &serde_json::Value, cwd: &Path) -> Option<String> {
-    let input = Path::new(str_arg(args, &["file_path", "path", "target_file"])?);
+    let input = Path::new(str_arg(args, LOCK_PATH_ARG_KEYS)?);
     let absolute = if input.is_absolute() {
         input.to_path_buf()
     } else {

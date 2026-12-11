@@ -43,18 +43,18 @@ releases/desktop/stable/
 
 ```powershell
 # Windows x64：NSIS 安装包同时是自动更新包和手动安装包，不必再传 -Installer
-.\publish-desktop.ps1 -Version 0.2.47 -Platform windows-x86_64 `
-  -Payload "C:\Users\zyfg9\Downloads\AtlasBuddy_0.2.47_x64-setup.exe"
+.\publish-desktop.ps1 -Version 0.2.53 -Platform windows-x86_64 `
+  -Payload "C:\Users\zyfg9\Downloads\AtlasBuddy_0.2.53_x64-setup.exe"
 
 # macOS Apple Silicon：自动更新用 .app.tar.gz，双击安装用 .dmg
-.\publish-desktop.ps1 -Version 0.2.47 -Platform darwin-aarch64 `
-  -Payload "C:\Users\zyfg9\Downloads\AtlasBuddy_0.2.47_aarch64.app.tar.gz" `
-  -Installer "C:\Users\zyfg9\Downloads\AtlasBuddy_0.2.47_aarch64.dmg"
+.\publish-desktop.ps1 -Version 0.2.53 -Platform darwin-aarch64 `
+  -Payload "C:\Users\zyfg9\Downloads\AtlasBuddy_0.2.53_aarch64.app.tar.gz" `
+  -Installer "C:\Users\zyfg9\Downloads\AtlasBuddy_0.2.53_aarch64.dmg"
 
 # macOS Intel：平台名是 darwin-x86_64，文件名里的架构是 x64
-.\publish-desktop.ps1 -Version 0.2.47 -Platform darwin-x86_64 `
-  -Payload "C:\Users\zyfg9\Downloads\AtlasBuddy_0.2.47_x64.app.tar.gz" `
-  -Installer "C:\Users\zyfg9\Downloads\AtlasBuddy_0.2.47_x64.dmg"
+.\publish-desktop.ps1 -Version 0.2.53 -Platform darwin-x86_64 `
+  -Payload "C:\Users\zyfg9\Downloads\AtlasBuddy_0.2.53_x64.app.tar.gz" `
+  -Installer "C:\Users\zyfg9\Downloads\AtlasBuddy_0.2.53_x64.dmg"
 ```
 
 成功时每条都会打印 `Published …`、`sha256`、`size`，以及 `Check: GET {public_base_url}/desktop/stable/update.json`。

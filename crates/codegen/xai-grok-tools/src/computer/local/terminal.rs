@@ -8,7 +8,9 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use tokio::fs::File;
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+#[cfg(not(windows))]
+use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
@@ -108,13 +110,62 @@ impl ActorSettings {
     }
 }
 
+#[cfg(not(unix))]
+struct ShutdownEvent(isize);
+
+#[cfg(not(unix))]
+impl ShutdownEvent {
+    fn new() -> Option<Self> {
+        use windows::Win32::System::Threading::CreateEventW;
+        // SAFETY: creating an unnamed manual-reset Win32 event with default
+        // security attributes; handle is closed in Drop once all waiters exit.
+        unsafe { CreateEventW(None, true, false, None).ok() }.map(|h| Self(h.0 as isize))
+    }
+
+    fn raw_handle(&self) -> windows::Win32::Foundation::HANDLE {
+        windows::Win32::Foundation::HANDLE(self.0 as *mut std::ffi::c_void)
+    }
+
+    fn signal(&self) {
+        use windows::Win32::System::Threading::SetEvent;
+        // SAFETY: `self.0` is a live event handle owned by this `ShutdownEvent`.
+        unsafe {
+            let _ = SetEvent(self.raw_handle());
+        }
+    }
+}
+
+#[cfg(not(unix))]
+impl Drop for ShutdownEvent {
+    fn drop(&mut self) {
+        use windows::Win32::Foundation::CloseHandle;
+        // SAFETY: every watcher thread holds an `Arc<ShutdownEvent>`, so Drop
+        // runs only after all `WaitForMultipleObjects` calls have returned.
+        unsafe {
+            let _ = CloseHandle(self.raw_handle());
+        }
+    }
+}
+
 /// Wakes the sweep when a child of this actor exits. Unix listens to the
-/// shared SIGCHLD; Windows registers one handle wait per spawned child.
+/// shared SIGCHLD; Windows registers one handle wait per spawned child on a
+/// lightweight dedicated OS thread (never Tokio's bounded `spawn_blocking` pool).
 struct ChildExitWake {
     #[cfg(unix)]
     signal: Option<tokio::signal::unix::Signal>,
     #[cfg(not(unix))]
     notify: std::sync::Arc<tokio::sync::Notify>,
+    #[cfg(not(unix))]
+    shutdown: Option<std::sync::Arc<ShutdownEvent>>,
+}
+
+#[cfg(not(unix))]
+impl Drop for ChildExitWake {
+    fn drop(&mut self) {
+        if let Some(ref shutdown) = self.shutdown {
+            shutdown.signal();
+        }
+    }
 }
 
 impl ChildExitWake {
@@ -124,6 +175,8 @@ impl ChildExitWake {
             signal: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child()).ok(),
             #[cfg(not(unix))]
             notify: std::sync::Arc::new(tokio::sync::Notify::new()),
+            #[cfg(not(unix))]
+            shutdown: ShutdownEvent::new().map(std::sync::Arc::new),
         }
     }
 
@@ -146,22 +199,41 @@ impl ChildExitWake {
     #[cfg(not(unix))]
     fn watch(&self, pid: u32) {
         let notify = std::sync::Arc::clone(&self.notify);
-        tokio::task::spawn_blocking(move || {
-            use windows::Win32::Foundation::CloseHandle;
-            use windows::Win32::System::Threading::{
-                INFINITE, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
-            };
-            // SAFETY: the handle is opened by pid at spawn time (the child is
-            // alive), used only for a synchronize wait, and closed here; an
-            // open failure falls back to the tick as the only trigger.
-            unsafe {
-                if let Ok(handle) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
-                    WaitForSingleObject(handle, INFINITE);
-                    let _ = CloseHandle(handle);
+        let shutdown = self.shutdown.clone();
+        // Use a small dedicated OS thread instead of `tokio::task::spawn_blocking`:
+        // session runtimes cap Tokio's blocking pool (e.g. 16 threads), so
+        // parking long-lived child waits there starves `tokio::fs` and other
+        // blocking work across the entire session. Failure to spawn falls back
+        // to the actor's periodic tick.
+        let _ = std::thread::Builder::new()
+            .name("terminal-child-exit".to_owned())
+            .stack_size(64 * 1024)
+            .spawn(move || {
+                use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+                use windows::Win32::System::Threading::{
+                    INFINITE, OpenProcess, PROCESS_SYNCHRONIZE, WaitForMultipleObjects,
+                    WaitForSingleObject,
+                };
+                // SAFETY: the handle is opened by pid at spawn time (the child is
+                // alive), used only for a synchronize wait, and closed here; an
+                // open failure falls back to the tick as the only trigger.
+                let woke_on_exit = unsafe {
+                    if let Ok(handle) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+                        let wait_res = if let Some(ref ev) = shutdown {
+                            WaitForMultipleObjects(&[handle, ev.raw_handle()], false, INFINITE)
+                        } else {
+                            WaitForSingleObject(handle, INFINITE)
+                        };
+                        let _ = CloseHandle(handle);
+                        wait_res == WAIT_OBJECT_0
+                    } else {
+                        true
+                    }
+                };
+                if woke_on_exit {
+                    notify.notify_one();
                 }
-            }
-            notify.notify_one();
-        });
+            });
     }
 }
 
@@ -1917,6 +1989,45 @@ impl LocalTerminalActor {
             process.last_notified_total = process.total_bytes;
         }
 
+        // Check whether the child has already exited BEFORE enforcing
+        // foreground_block_budget or timeout: if the actor tick was delayed
+        // past the budget after the process had already terminated, we must
+        // reap and return its real exit status instead of misreporting
+        // `auto_backgrounded` ("Process is still running.").
+        let _process_done = stdout_eof && stderr_eof;
+        // Post-exit drains run off the actor: fast commands can exit before the
+        // reads above see their output, but a due deadline elsewhere must not
+        // wait out this task's DRAIN_TIMEOUT.
+        match process.child.try_wait() {
+            Ok(Some(status)) => {
+                process.draining = true;
+                spawn_detached_drain(
+                    self.self_tx.clone(),
+                    terminal_id.to_owned(),
+                    process.child.stdout.take(),
+                    process.child.stderr.take(),
+                    extract_exit_status(status),
+                );
+                return;
+            }
+            Ok(None) => {}
+            // An erroring `try_wait` is no proof the child was collected; keep polling.
+            Err(e) => {
+                process.draining = true;
+                spawn_detached_drain(
+                    self.self_tx.clone(),
+                    terminal_id.to_owned(),
+                    process.child.stdout.take(),
+                    process.child.stderr.take(),
+                    ExitStatus {
+                        exit_code: None,
+                        signal: Some(format!("error: {}", e)),
+                    },
+                );
+                return;
+            }
+        }
+
         // Auto-bg budget: a second timer, independent of `timeout`, that only
         // backgrounds, never kills; the `timeout` check below kills when auto-bg is off.
         if !process.lifecycle.has_exited()
@@ -1952,42 +2063,6 @@ impl LocalTerminalActor {
             process.flush_and_truncate_output_file().await;
             let result = Ok(process.to_result());
             process.notify_waiters(result);
-            return;
-        }
-
-        let process_done = stdout_eof && stderr_eof;
-        // Post-exit drains run off the actor: fast commands can exit before the
-        // reads above see their output, but a due deadline elsewhere must not
-        // wait out this task's DRAIN_TIMEOUT.
-        match process.child.try_wait() {
-            Ok(Some(status)) => {
-                process.draining = true;
-                spawn_detached_drain(
-                    self.self_tx.clone(),
-                    terminal_id.to_owned(),
-                    process.child.stdout.take(),
-                    process.child.stderr.take(),
-                    extract_exit_status(status),
-                );
-            }
-            Ok(None) if process_done => {
-                // Streams closed but the process hasn't exited yet.
-            }
-            Ok(None) => {}
-            // An erroring `try_wait` is no proof the child was collected; keep polling.
-            Err(e) => {
-                process.draining = true;
-                spawn_detached_drain(
-                    self.self_tx.clone(),
-                    terminal_id.to_owned(),
-                    process.child.stdout.take(),
-                    process.child.stderr.take(),
-                    ExitStatus {
-                        exit_code: None,
-                        signal: Some(format!("error: {}", e)),
-                    },
-                );
-            }
         }
     }
 
@@ -2775,8 +2850,9 @@ impl TerminalBackend for LocalTerminalBackend {
 // Helper functions
 // ============================================================================
 
-/// `Waker::noop()` is safe: the actor polls periodically and needs no pipe
-/// wake-ups. Avoids a timeout-per-read costing O(N × 20 ms) per tick.
+/// `Waker::noop()` is safe on Unix: pipes are non-blocking fds polled via
+/// epoll/kqueue, so `poll_read` never spawns a blocking thread.
+#[cfg(unix)]
 fn try_read_nonblocking(
     reader: &mut (impl tokio::io::AsyncRead + Unpin),
     buf: &mut [u8],
@@ -2793,6 +2869,142 @@ fn try_read_nonblocking(
         Poll::Ready(Err(e)) => Some(Err(e)),
         Poll::Pending => None,
     }
+}
+
+/// On Windows, Tokio's `ChildStdout`/`ChildStderr` wrap anonymous pipes in
+/// `tokio::io::Blocking`, so calling `AsyncRead::poll_read` parks a thread from
+/// Tokio's bounded `spawn_blocking` pool in `ReadFile` — and cannot be cancelled
+/// on timeout when an orphan grandchild keeps the write end open.
+///
+/// Use `PeekNamedPipe` + bounded `ReadFile` directly on the raw handle so pipe
+/// polling and draining consume zero Tokio blocking threads and never leak.
+#[cfg(windows)]
+fn try_read_nonblocking(
+    reader: &mut (impl std::os::windows::io::AsRawHandle + ?Sized),
+    buf: &mut [u8],
+) -> Option<std::io::Result<usize>> {
+    use windows::Win32::Foundation::{
+        ERROR_BROKEN_PIPE, ERROR_PIPE_NOT_CONNECTED, HANDLE, WIN32_ERROR,
+    };
+    use windows::Win32::Storage::FileSystem::ReadFile;
+    use windows::Win32::System::Pipes::PeekNamedPipe;
+
+    if buf.is_empty() {
+        return Some(Ok(0));
+    }
+
+    let handle = HANDLE(reader.as_raw_handle());
+    let mut avail: u32 = 0;
+    // SAFETY: `handle` is borrowed from a live child pipe wrapper for this
+    // synchronous call; `avail` is a valid stack out-pointer.
+    let peek_res = unsafe { PeekNamedPipe(handle, None, 0, None, Some(&mut avail), None) };
+    if let Err(err) = peek_res {
+        let code = err.code();
+        if code == ERROR_BROKEN_PIPE.to_hresult() || code == ERROR_PIPE_NOT_CONNECTED.to_hresult() {
+            return Some(Ok(0));
+        }
+        return Some(Err(WIN32_ERROR::from_error(&err)
+            .map(|w| std::io::Error::from_raw_os_error(w.0 as i32))
+            .unwrap_or_else(|| std::io::Error::other(err))));
+    }
+    if avail == 0 {
+        return None;
+    }
+
+    let to_read = (avail as usize).min(buf.len());
+    let mut bytes_read: u32 = 0;
+    // SAFETY: `to_read <= buf.len()` and `avail >= to_read > 0`, so `ReadFile`
+    // drains already-buffered bytes immediately without blocking.
+    let read_res = unsafe {
+        ReadFile(
+            handle,
+            Some(&mut buf[..to_read]),
+            Some(&mut bytes_read),
+            None,
+        )
+    };
+    match read_res {
+        Ok(()) => Some(Ok(bytes_read as usize)),
+        Err(err) => {
+            let code = err.code();
+            if code == ERROR_BROKEN_PIPE.to_hresult()
+                || code == ERROR_PIPE_NOT_CONNECTED.to_hresult()
+            {
+                Some(Ok(0))
+            } else {
+                Some(Err(WIN32_ERROR::from_error(&err)
+                    .map(|w| std::io::Error::from_raw_os_error(w.0 as i32))
+                    .unwrap_or_else(|| std::io::Error::other(err))))
+            }
+        }
+    }
+}
+
+/// Drains both pipes on Windows using non-blocking `PeekNamedPipe` + `ReadFile`
+/// polling until both hit EOF or `DRAIN_TIMEOUT` elapses. Returns `true` if
+/// timed out. Consumes zero Tokio `spawn_blocking` threads and leaves no
+/// un-cancellable `ReadFile` threads behind if an orphan holds a pipe open.
+#[cfg(windows)]
+async fn drain_pipes_nonblocking(
+    mut stdout: Option<&mut tokio::process::ChildStdout>,
+    mut stderr: Option<&mut tokio::process::ChildStderr>,
+    mut on_bytes: impl FnMut(&[u8]),
+) -> bool {
+    const DRAIN_POLL_INTERVAL: Duration = Duration::from_millis(10);
+    let deadline = tokio::time::Instant::now() + DRAIN_TIMEOUT;
+    let mut buf = [0u8; READ_BUFFER_SIZE];
+    let mut stdout_done = stdout.is_none();
+    let mut stderr_done = stderr.is_none();
+
+    while !stdout_done || !stderr_done {
+        let mut made_progress = false;
+        if !stdout_done {
+            if let Some(ref mut pipe) = stdout {
+                loop {
+                    match try_read_nonblocking(*pipe, &mut buf) {
+                        Some(Ok(0)) | Some(Err(_)) => {
+                            stdout_done = true;
+                            break;
+                        }
+                        Some(Ok(n)) => {
+                            made_progress = true;
+                            on_bytes(buf.get(..n).unwrap_or(&[]));
+                        }
+                        None => break,
+                    }
+                }
+            }
+        }
+        if !stderr_done {
+            if let Some(ref mut pipe) = stderr {
+                loop {
+                    match try_read_nonblocking(*pipe, &mut buf) {
+                        Some(Ok(0)) | Some(Err(_)) => {
+                            stderr_done = true;
+                            break;
+                        }
+                        Some(Ok(n)) => {
+                            made_progress = true;
+                            on_bytes(buf.get(..n).unwrap_or(&[]));
+                        }
+                        None => break,
+                    }
+                }
+            }
+        }
+        if stdout_done && stderr_done {
+            return false;
+        }
+        if !made_progress {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return true;
+            }
+            let sleep_for = (deadline - now).min(DRAIN_POLL_INTERVAL);
+            tokio::time::sleep(sleep_for).await;
+        }
+    }
+    false
 }
 /// Fire-and-forget; the poll loop reaps on the next tick.
 fn send_sigterm_to_group(process: &ProcessState) {
@@ -2825,33 +3037,45 @@ fn send_sigkill_to_group(process: &mut ProcessState) {
 fn spawn_detached_drain(
     self_tx: mpsc::WeakSender<TerminalCommand>,
     task_id: String,
-    stdout: Option<tokio::process::ChildStdout>,
-    stderr: Option<tokio::process::ChildStderr>,
+    #[allow(unused_mut)] mut stdout: Option<tokio::process::ChildStdout>,
+    #[allow(unused_mut)] mut stderr: Option<tokio::process::ChildStderr>,
     status: ExitStatus,
 ) {
     tokio::spawn(async move {
         let mut output = Vec::new();
-        let _ = tokio::time::timeout(DRAIN_TIMEOUT, async {
-            if let Some(mut stdout) = stdout {
-                let mut buf = [0u8; READ_BUFFER_SIZE];
-                loop {
-                    match stdout.read(&mut buf).await {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => output.extend_from_slice(buf.get(..n).unwrap_or(&[])),
+        #[cfg(windows)]
+        {
+            let _ = drain_pipes_nonblocking(stdout.as_mut(), stderr.as_mut(), |chunk| {
+                output.extend_from_slice(chunk);
+            })
+            .await;
+            drop(stdout);
+            drop(stderr);
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = tokio::time::timeout(DRAIN_TIMEOUT, async {
+                if let Some(mut stdout) = stdout {
+                    let mut buf = [0u8; READ_BUFFER_SIZE];
+                    loop {
+                        match stdout.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => output.extend_from_slice(buf.get(..n).unwrap_or(&[])),
+                        }
                     }
                 }
-            }
-            if let Some(mut stderr) = stderr {
-                let mut buf = [0u8; READ_BUFFER_SIZE];
-                loop {
-                    match stderr.read(&mut buf).await {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => output.extend_from_slice(buf.get(..n).unwrap_or(&[])),
+                if let Some(mut stderr) = stderr {
+                    let mut buf = [0u8; READ_BUFFER_SIZE];
+                    loop {
+                        match stderr.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => output.extend_from_slice(buf.get(..n).unwrap_or(&[])),
+                        }
                     }
                 }
-            }
-        })
-        .await;
+            })
+            .await;
+        }
         if let Some(tx) = self_tx.upgrade() {
             let _ = tx
                 .send(TerminalCommand::DrainedOutput {
@@ -2867,6 +3091,26 @@ fn spawn_detached_drain(
 /// Bounded by `DRAIN_TIMEOUT`: a backgrounded child holding the pipe open
 /// must not block the actor loop indefinitely.
 async fn drain_remaining_output(process: &mut ProcessState) {
+    #[cfg(windows)]
+    let timed_out = {
+        let mut collected = Vec::new();
+        let timed_out = drain_pipes_nonblocking(
+            process.child.stdout.as_mut(),
+            process.child.stderr.as_mut(),
+            |chunk| collected.extend_from_slice(chunk),
+        )
+        .await;
+        if !collected.is_empty() {
+            process.output_buffer.extend_from_slice(&collected);
+            process.total_bytes += collected.len();
+            if let Some(ref mut file) = process.file_handle {
+                let _ = file.write_all(&collected).await;
+            }
+        }
+        timed_out
+    };
+
+    #[cfg(not(windows))]
     let timed_out = tokio::time::timeout(DRAIN_TIMEOUT, async {
         if let Some(stdout) = process.child.stdout.as_mut() {
             let mut buf = [0u8; READ_BUFFER_SIZE];
@@ -2904,9 +3148,10 @@ async fn drain_remaining_output(process: &mut ProcessState) {
             }
         }
     })
-    .await;
+    .await
+    .is_err();
 
-    if timed_out.is_err() {
+    if timed_out {
         tracing::debug!(
             command = %process.command,
             "drain timed out after {:?}, a backgrounded child may be holding the pipe open",
@@ -2945,7 +3190,19 @@ async fn take_available_output(process: &mut ProcessState) {
     process.maybe_truncate();
 }
 
+#[cfg(unix)]
 fn read_available(reader: &mut (impl tokio::io::AsyncRead + Unpin), out: &mut Vec<u8>) {
+    let mut buf = [0u8; READ_BUFFER_SIZE];
+    loop {
+        match try_read_nonblocking(reader, &mut buf) {
+            Some(Ok(0)) | Some(Err(_)) | None => return,
+            Some(Ok(n)) => out.extend_from_slice(buf.get(..n).unwrap_or(&[])),
+        }
+    }
+}
+
+#[cfg(windows)]
+fn read_available(reader: &mut (impl std::os::windows::io::AsRawHandle + ?Sized), out: &mut Vec<u8>) {
     let mut buf = [0u8; READ_BUFFER_SIZE];
     loop {
         match try_read_nonblocking(reader, &mut buf) {
@@ -4880,6 +5137,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn test_parse_login_env_capture() {
         let stdout = "motd noise\n\x01/opt/rc/bin:/usr/bin\x01\
@@ -4910,6 +5168,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn test_parse_login_env_capture_path_only() {
         let (path, env) = parse_login_env_capture("\x01/usr/bin\x01");
@@ -5737,5 +5996,127 @@ mod tests {
             Some("test-owner"),
             "owner_session_id should propagate from request to snapshot"
         );
+    }
+
+    /// Regression test (T-27): on Windows, concurrent live child processes must
+    /// not occupy Tokio's bounded `spawn_blocking` pool for either exit waits
+    /// (`ChildExitWake`) or pipe polling/draining (`PeekNamedPipe` + `ReadFile`).
+    #[cfg(windows)]
+    #[test]
+    fn windows_blocking_pool_not_exhausted_by_concurrent_background_processes() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(2)
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            let backend = LocalTerminalBackend::new();
+            let mut task_ids = Vec::new();
+            for i in 0..6 {
+                let mut req = make_request("ping -n 30 127.0.0.1 >nul");
+                req.tool_call_id = format!("win-pool-{i}");
+                let bg = backend.run_background(req).await.unwrap();
+                task_ids.push(bg.task_id);
+            }
+
+            // Let several actor poll ticks run while all 6 children are alive.
+            tokio::time::sleep(Duration::from_millis(250)).await;
+
+            // Both blocking slots must still be free (no child holds a Tokio blocking thread).
+            let probe = tokio::time::timeout(
+                Duration::from_millis(500),
+                tokio::task::spawn_blocking(|| 42usize),
+            )
+            .await
+            .expect("spawn_blocking must not starve while 6 Windows children are alive")
+            .unwrap();
+            assert_eq!(probe, 42);
+
+            for id in &task_ids {
+                backend.kill_task(id).await;
+            }
+
+            let probe_after = tokio::time::timeout(
+                Duration::from_millis(500),
+                tokio::task::spawn_blocking(|| 99usize),
+            )
+            .await
+            .expect("spawn_blocking must remain healthy after killing children")
+            .unwrap();
+            assert_eq!(probe_after, 99);
+        });
+    }
+
+    /// Regression test (T-27): when an exited process leaves a pipe open past
+    /// `DRAIN_TIMEOUT` (e.g. an orphan grandchild inherited stdout), draining on
+    /// Windows must time out cleanly without leaking Tokio blocking threads.
+    #[cfg(windows)]
+    #[test]
+    fn windows_orphan_pipe_drain_timeout_does_not_leak_blocking_threads() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(2)
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            // Spawn 4 children whose stdout is kept open after the parent shell
+            // would exit by running a short sleeper while we drop/drain them.
+            let mut children = Vec::new();
+            for _ in 0..4 {
+                let mut cmd = tokio::process::Command::new("cmd");
+                cmd.args(["/C", "echo ready & ping -n 10 127.0.0.1 >nul"])
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .kill_on_drop(true);
+                #[allow(clippy::disallowed_methods)]
+                children.push(cmd.spawn().unwrap());
+            }
+
+            // Give the children a moment to write "ready".
+            tokio::time::sleep(Duration::from_millis(150)).await;
+
+            let mut handles = Vec::new();
+            for child in &mut children {
+                let mut stdout = child.stdout.take();
+                let mut stderr = child.stderr.take();
+                handles.push(tokio::spawn(async move {
+                    let mut out = Vec::new();
+                    let timed_out = drain_pipes_nonblocking(
+                        stdout.as_mut(),
+                        stderr.as_mut(),
+                        |chunk| out.extend_from_slice(chunk),
+                    )
+                    .await;
+                    (timed_out, out)
+                }));
+            }
+
+            for h in handles {
+                let (timed_out, out) = h.await.unwrap();
+                assert!(timed_out, "open pipe should hit DRAIN_TIMEOUT");
+                let text = String::from_utf8_lossy(&out);
+                assert!(
+                    text.contains("ready"),
+                    "buffered bytes before timeout must still be collected, got: {text:?}"
+                );
+            }
+
+            // Even after 4 concurrent drain timeouts on a 2-thread blocking pool,
+            // spawn_blocking must complete immediately (0 leaked threads).
+            let probe = tokio::time::timeout(
+                Duration::from_millis(500),
+                tokio::task::spawn_blocking(|| 7usize),
+            )
+            .await
+            .expect("drain timeouts must not leak Tokio spawn_blocking threads")
+            .unwrap();
+            assert_eq!(probe, 7);
+
+            for mut child in children {
+                let _ = child.kill().await;
+            }
+        });
     }
 }

@@ -1358,6 +1358,7 @@ ${%- if shell_uses_semicolon %}
 ${%- endif %}
 ${%- if not has_unix_utilities %}
   - The Unix utilities `grep`, `head`, `tail`, `sed`, `awk`, and `find` are NOT available in this shell. Use the dedicated tools instead.
+  - Do not use Select-String, Get-Content, or rg to search or read source files. Use the grep tool for content search and read_file for a known file, once, over the relevant range. Do not run the same search twice.
 ${%- endif %}"#
     }
 
@@ -1373,6 +1374,7 @@ ${%- if shell_uses_semicolon %}
 ${%- endif %}
 ${%- if not has_unix_utilities %}
   - The Unix utilities `grep`, `head`, `tail`, `sed`, `awk`, and `find` are NOT available in this shell. Use the dedicated tools instead.
+  - Do not use Select-String, Get-Content, or rg to search or read source files. Use the grep tool for content search and read_file for a known file, once, over the relevant range. Do not run the same search twice.
 ${%- endif %}"#
     }
 
@@ -4965,6 +4967,25 @@ mod tests {
             let unix = render(BashTool::default_description_template_disabled(), true);
             let pwsh = render(BashTool::default_description_template_disabled(), false);
             assert_ne!(unix, pwsh);
+        }
+
+        #[test]
+        fn powershell_shell_forbids_select_string_and_rg() {
+            for template in [
+                BashTool::default_description_template_enabled(),
+                BashTool::default_description_template_disabled(),
+            ] {
+                let unix = render(template, true);
+                let pwsh = render(template, false);
+                assert!(
+                    pwsh.contains("Select-String"),
+                    "PowerShell description must forbid Select-String:\n{pwsh}"
+                );
+                assert!(
+                    !unix.contains("Select-String"),
+                    "Unix description must not mention Select-String:\n{unix}"
+                );
+            }
         }
     }
 }

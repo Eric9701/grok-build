@@ -42,6 +42,13 @@ pub const CONFUSABLE_MAP: &[(char, &str)] = &[
     ('\u{2013}', "-"),   // – en-dash
     ('\u{2026}', "..."), // … horizontal ellipsis
     ('\u{00A0}', " "),   // non-breaking space
+    ('\u{FF0C}', ","),   // ， fullwidth comma
+    ('\u{FF1A}', ":"),   // ： fullwidth colon
+    ('\u{FF1B}', ";"),   // ； fullwidth semicolon
+    ('\u{FF01}', "!"),   // ！ fullwidth exclamation mark
+    ('\u{FF1F}', "?"),   // ？ fullwidth question mark
+    ('\u{FF08}', "("),   // （ fullwidth left parenthesis
+    ('\u{FF09}', ")"),   // ） fullwidth right parenthesis
 ];
 
 /// A single detected confusable character with its location metadata.
@@ -534,6 +541,26 @@ mod tests {
         let orig_slice = remap_first_match(original, &normalized, &map, pattern);
 
         assert_eq!(orig_slice, original);
+        assert_eq!(normalize_confusables(orig_slice), pattern);
+    }
+
+    #[test]
+    fn normalize_fullwidth_cjk_punctuation() {
+        let s = "提示\u{FF1A}搜索模式下不支持\u{FF01}\u{FF01}\u{FF0C}请确认\u{FF08}是\u{FF1B}否\u{FF09}\u{FF1F}";
+        assert!(has_confusables(s));
+        assert_eq!(
+            normalize_confusables(s),
+            "提示:搜索模式下不支持!!,请确认(是;否)?"
+        );
+    }
+
+    #[test]
+    fn remap_fullwidth_cjk_punctuation_roundtrip() {
+        let original = "点击该键\u{FF1A}Toast 提示\"搜索模式下不支持扫码定位\u{FF01}\u{FF01}\"\u{FF0C}不保存";
+        let (normalized, map) = build_offset_map(original);
+        let pattern = "提示\"搜索模式下不支持扫码定位!!\",不保存";
+        let orig_slice = remap_first_match(original, &normalized, &map, pattern);
+        assert_eq!(orig_slice, "提示\"搜索模式下不支持扫码定位\u{FF01}\u{FF01}\"\u{FF0C}不保存");
         assert_eq!(normalize_confusables(orig_slice), pattern);
     }
 }

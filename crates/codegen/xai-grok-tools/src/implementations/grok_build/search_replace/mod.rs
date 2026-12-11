@@ -105,10 +105,10 @@ pub struct SearchReplaceParams {
     /// includes the guard sentence only when this is enabled (see `versioned_definition`).
     #[serde(default)]
     pub empty_old_string_does_not_override: bool,
-    /// When true, enable normalized-fallback matching for Unicode confusable characters (smart quotes, em-dashes, etc.).
+    /// When true, enable normalized-fallback matching for Unicode confusable characters (smart quotes, em-dashes, fullwidth CJK punctuation, etc.).
     /// When exact byte matching fails, the tool will retry with confusable-normalized comparison and perform the
-    /// replacement if an unambiguous match is found. Default: `false` — disabled until Stage 1 diagnostics are stable.
-    #[serde(default)]
+    /// replacement if an unambiguous match is found. Default: `true`.
+    #[serde(default = "default_true")]
     pub unicode_normalized_fallback: bool,
     /// When true, append a hint that the user may have changed the file to `NoMatchesFound` error
     /// messages. This nudges the model to re-read instead of blindly retrying with the same stale
@@ -121,7 +121,7 @@ impl Default for SearchReplaceParams {
         Self {
             skip_read_before_edit: false,
             empty_old_string_does_not_override: false,
-            unicode_normalized_fallback: false,
+            unicode_normalized_fallback: true,
             include_user_edit_hint: true,
         }
     }
@@ -403,27 +403,88 @@ async fn handle_new_file_creation(
         },
     ))
 }
-/// Return a short nearest-match hint for a `NoMatchesFound` error message. Finds the first file
-/// line containing the longest token from `old_string`'s first line. Returns `"\n\nNearest match:
-/// line N: <content>"` (≤200 chars), or an empty string if no match is found.
+fn format_nearest_match_hint(line_idx: usize, line: &str) -> String {
+    let full = format!(
+        "\n\nNearest match: line {}: {}",
+        line_idx + 1,
+        line.trim_end()
+    );
+    truncate_str_with_marker(&full, 200).into_owned()
+}
+
+/// Return a short nearest-match hint for a `NoMatchesFound` error message.
+///
+/// Tries three progressively looser strategies so both whitespace-delimited code
+/// and CJK/punctuation-heavy prose find a useful anchor line:
+/// 1. Exact substring match of the longest whitespace token from `old_string`'s first line.
+/// 2. Confusable-normalized substring match of that same token (catches fullwidth vs ASCII
+///    punctuation and smart quotes).
+/// 3. Multi-anchor scoring over alphanumeric/CJK identifier segments split on punctuation and
+///    whitespace (catches CJK lines without spaces where a punctuation mark or word differs).
+///
+/// Returns `"\n\nNearest match: line N: <content>"` (≤200 chars), or an empty string if no
+/// confident match is found.
 fn build_nearest_match_hint(file: &str, old_string: &str) -> String {
-    let keyword = old_string
-        .lines()
-        .next()
-        .unwrap_or("")
+    let first_line = old_string.lines().next().unwrap_or("");
+    let keyword = first_line
         .split_whitespace()
         .max_by_key(|w| w.len())
         .unwrap_or("");
     if keyword.is_empty() {
         return String::new();
     }
-    file.lines()
-        .enumerate()
-        .find(|(_, l)| l.contains(keyword))
-        .map(|(i, l)| {
-            let full = format!("\n\nNearest match: line {}: {}", i + 1, l.trim_end());
-            truncate_str_with_marker(&full, 200).into_owned()
+
+    // Tier 1: exact match on longest whitespace token.
+    if let Some((i, l)) = file.lines().enumerate().find(|(_, l)| l.contains(keyword)) {
+        return format_nearest_match_hint(i, l);
+    }
+
+    // Tier 2: confusable-normalized match on longest whitespace token.
+    let norm_keyword = crate::util::unicode_confusables::normalize_confusables(keyword);
+    if !norm_keyword.is_empty()
+        && let Some((i, l)) = file.lines().enumerate().find(|(_, l)| {
+            crate::util::unicode_confusables::normalize_confusables(l).contains(&norm_keyword)
         })
+    {
+        return format_nearest_match_hint(i, l);
+    }
+
+    // Tier 3: split first line on punctuation/whitespace into alphanumeric/CJK
+    // segments and pick the best-scoring line (helpful for CJK prose with no spaces).
+    let mut segments: Vec<&str> = first_line
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|s| s.chars().count() >= 2)
+        .collect();
+    segments.sort_by(|a, b| b.len().cmp(&a.len()));
+    segments.dedup();
+    segments.truncate(8);
+    if segments.is_empty() {
+        return String::new();
+    }
+
+    let mut best: Option<(usize, usize, usize, &str)> = None; // (score_bytes, hit_count, line_idx, line)
+    for (i, l) in file.lines().enumerate() {
+        let mut score = 0usize;
+        let mut hits = 0usize;
+        for seg in &segments {
+            if l.contains(seg) {
+                score += seg.len();
+                hits += 1;
+            }
+        }
+        // Require either a substantial anchor (>= 6 UTF-8 bytes, e.g. >= 2 CJK
+        // chars or >= 6 ASCII chars) or >= 2 distinct segment hits to avoid noisy
+        // matches on short common tokens like "if"/"in".
+        if (score >= 6 || hits >= 2)
+            && best.is_none_or(|(best_score, best_hits, _, _)| {
+                (score, hits) > (best_score, best_hits)
+            })
+        {
+            best = Some((score, hits, i, l));
+        }
+    }
+
+    best.map(|(_, _, i, l)| format_nearest_match_hint(i, l))
         .unwrap_or_default()
 }
 /// Unicode-confusable diagnostic when an exact match fails but typography may have caused the miss.
@@ -575,10 +636,11 @@ async fn handle_replacement(
         .collect();
     let mut used_normalized_fallback = false;
     if positions.is_empty() {
-        let fallback_enabled = {
+        let fallback_enabled = !is_legacy && {
             let res = resources.lock().await;
             res.get::<Params<SearchReplaceParams>>()
-                .is_some_and(|p| p.0.unicode_normalized_fallback)
+                .map(|p| p.0.unicode_normalized_fallback)
+                .unwrap_or(true)
         };
         if fallback_enabled {
             match find_normalized_match_positions(&match_text, &input.old_string) {
@@ -2164,7 +2226,8 @@ neutTest_set);
             hint
         );
     }
-    /// Integration: NoMatchesFound message includes confusable hint for smart quotes.
+    /// Integration: NoMatchesFound message includes confusable hint for smart quotes
+    /// when normalized fallback is disabled.
     #[tokio::test]
     async fn no_matches_includes_confusable_hint_for_smart_quotes() {
         let tmp = TempDir::new().unwrap();
@@ -2175,6 +2238,7 @@ neutTest_set);
         resources.insert(Params(SearchReplaceParams {
             skip_read_before_edit: true,
             empty_old_string_does_not_override: false,
+            unicode_normalized_fallback: false,
             ..Default::default()
         }));
         let input = make_input("doc.md", "\"stream through\"", "replacement");
@@ -2637,6 +2701,60 @@ neutTest_set);
             SearchReplaceOutput::EditsApplied(_) => {
                 let written = std::fs::read(tmp.path().join("test.txt")).unwrap();
                 assert_eq!(written, b"line1\r\nREPLACED\r\nline4\r\n");
+            }
+            other => panic!("Expected EditsApplied, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn hint_finds_chinese_line_with_fullwidth_punctuation_mismatch() {
+        let file = "前置说明\n4. **搜索/过滤模式**下（`modifyItemPosition < 0`）点击该键：Toast 提示\"搜索模式下不支持扫码定位！！\"，不保存、不开灯、不打开下一项。\n后续内容";
+        let old_string = "4. **搜索/过滤模式**下(`modifyItemPosition < 0`)点击该键:Toast 提示\"搜索模式下不支持扫码定位!!\",不保存、不开灯、不打开下一项。";
+        let hint = build_nearest_match_hint(file, old_string);
+        assert!(
+            hint.contains("Nearest match: line 2:"),
+            "expected line 2 hint for fullwidth punctuation mismatch, got: {hint:?}"
+        );
+    }
+
+    #[test]
+    fn hint_finds_chinese_line_with_partial_wording_diff() {
+        let file = "第一行普通内容\n搜索模式下不支持扫码定位，请先清空搜索词后再重试。\n第三行结束";
+        let old_string = "搜索模式下不支持扫码定位,点击无效直接返回。";
+        let hint = build_nearest_match_hint(file, old_string);
+        assert!(
+            hint.contains("Nearest match: line 2:"),
+            "expected line 2 hint via CJK anchor segments, got: {hint:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn default_params_fallback_matches_fullwidth_cjk_punctuation() {
+        let tmp = TempDir::new().unwrap();
+        let original = "前置行\n提示：搜索模式下不支持扫码定位！！，直接 return。\n后续行\n";
+        std::fs::write(tmp.path().join("doc.md"), original).unwrap();
+        let tool = SearchReplaceTool;
+        let mut resources = test_resources(tmp.path());
+        resources.insert(Params(SearchReplaceParams::default()));
+        let input = make_input(
+            "doc.md",
+            "提示:搜索模式下不支持扫码定位!!,直接 return。",
+            "提示：搜索模式下请先退出过滤，再扫码定位。",
+        );
+        let result = xai_tool_runtime::Tool::run(&tool, test_ctx(resources.into_shared()), input)
+            .await
+            .unwrap();
+        match result {
+            SearchReplaceOutput::EditsApplied(a) => {
+                assert!(
+                    a.unicode_normalized,
+                    "fullwidth CJK punctuation match should set unicode_normalized=true"
+                );
+                let written = std::fs::read_to_string(tmp.path().join("doc.md")).unwrap();
+                assert_eq!(
+                    written,
+                    "前置行\n提示：搜索模式下请先退出过滤，再扫码定位。\n后续行\n"
+                );
             }
             other => panic!("Expected EditsApplied, got {:?}", other),
         }
