@@ -16,6 +16,7 @@ pub(crate) enum SamplerCommand {
     /// Fire-and-forget: results come via events.
     /// When `completion_tx` is set the per-request task also signals that channel for `submit_and_collect` callers.
     Submit {
+        trace: Option<crate::inference::Call>,
         request_id: RequestId,
         request: Box<ConversationRequest>,
         config: Option<Box<SamplerConfig>>,

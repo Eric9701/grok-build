@@ -2413,10 +2413,10 @@ pub(super) async fn run_session(
                     // `turn_succeeded` keeps cancelled/errored/refused turns from triggering a fresh model call.
                     // A user who hit Ctrl+C wants model activity to stop.
                     if turn_ran && turn_succeeded {
-                        session.restart_turn_summary(completed_prompt_id);
+                        session.restart_turn_summary(completed_prompt_id.clone());
                         // Early-session auto-title refresh (turns 3 and 6), then frozen
                         // Same success gating as the turn summary
-                        session.maybe_refresh_title();
+                        session.refresh_title_for_prompt(Some(&completed_prompt_id));
                     }
                 }
         }

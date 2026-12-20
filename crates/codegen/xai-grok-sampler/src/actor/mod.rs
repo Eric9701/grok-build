@@ -85,6 +85,7 @@ impl SamplerActor {
     fn handle_command(&mut self, cmd: SamplerCommand) {
         match cmd {
             SamplerCommand::Submit {
+                trace,
                 request_id,
                 request,
                 config,
@@ -105,6 +106,7 @@ impl SamplerActor {
                 let retry_policy = self.state.retry_policy.clone();
                 let request_inner = *request;
                 self.tasks.spawn(request_task::run_request_task(
+                    trace,
                     request_id,
                     request_inner,
                     effective_config,

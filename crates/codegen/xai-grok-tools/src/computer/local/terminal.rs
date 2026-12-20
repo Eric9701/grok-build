@@ -274,6 +274,11 @@ enum TerminalCommand {
         reply: oneshot::Sender<Result<BackgroundHandle, ComputerError>>,
     },
 
+    WatchTaskOutput {
+        task_id: String,
+        cursor: usize,
+        reply: oneshot::Sender<Option<tokio::sync::watch::Receiver<()>>>,
+    },
     GetTask {
         task_id: String,
         reply: oneshot::Sender<Option<TaskSnapshot>>,
@@ -387,6 +392,7 @@ struct ProcessState {
     truncated: bool,
     /// Monotonic byte count, unaffected by buffer truncation.
     total_bytes: usize,
+    output_watch: Option<tokio::sync::watch::Sender<()>>,
     lifecycle: Lifecycle,
 
     /// A detached drain owns the pipes; sweeps skip the task until it lands.
@@ -509,11 +515,19 @@ impl ProcessState {
 
     /// The output is not final until `finish_output`.
     fn mark_exited(&mut self, status: ExitStatus) {
+        self.output_watch.take();
         if !self.lifecycle.has_exited() {
             self.lifecycle = Lifecycle::Exiting {
                 status,
                 since: Instant::now(),
             };
+        }
+    }
+
+    fn record_output_bytes(&mut self, count: usize) {
+        self.total_bytes += count;
+        if count != 0 {
+            self.output_watch.take();
         }
     }
 
@@ -1063,7 +1077,7 @@ impl LocalTerminalActor {
                 };
                 if !output.is_empty() {
                     process.output_buffer.extend_from_slice(&output);
-                    process.total_bytes += output.len();
+                    process.record_output_bytes(output.len());
                     if let Some(ref mut file) = process.file_handle {
                         let _ = file.write_all(&output).await;
                     }
@@ -1099,6 +1113,22 @@ impl LocalTerminalActor {
             }
             TerminalCommand::RunBackground { request, reply } => {
                 self.handle_run_background(request, reply).await;
+            }
+            TerminalCommand::WatchTaskOutput {
+                task_id,
+                cursor,
+                reply,
+            } => {
+                let subscription = self
+                    .processes
+                    .get_mut(&task_id)
+                    .filter(|p| p.is_running() && p.total_bytes == cursor)
+                    .map(|p| {
+                        p.output_watch
+                            .get_or_insert_with(|| tokio::sync::watch::channel(()).0)
+                            .subscribe()
+                    });
+                let _ = reply.send(subscription);
             }
             TerminalCommand::GetTask { task_id, reply } => {
                 let snapshot = match self.processes.get(&task_id) {
@@ -1284,6 +1314,7 @@ impl LocalTerminalActor {
             front_buffer: None,
             truncated: false,
             total_bytes: 0,
+            output_watch: None,
             lifecycle: Lifecycle::Running,
             draining: false,
             bg_status: BackgroundStatus::Foreground {
@@ -1431,6 +1462,7 @@ impl LocalTerminalActor {
             front_buffer: None,
             truncated: false,
             total_bytes: 0,
+            output_watch: None,
             lifecycle: Lifecycle::Running,
             draining: false,
             bg_status: BackgroundStatus::Backgrounded {
@@ -1963,7 +1995,7 @@ impl LocalTerminalActor {
         // Flush so readers (`read_file` on the output file) see output promptly.
         if !new_bytes.is_empty() {
             process.output_buffer.extend_from_slice(&new_bytes);
-            process.total_bytes += new_bytes.len();
+            process.record_output_bytes(new_bytes.len());
             if let Some(ref mut file) = process.file_handle {
                 let _ = file.write_all(&new_bytes).await;
                 let _ = file.flush().await;
@@ -2640,6 +2672,23 @@ impl TerminalBackend for LocalTerminalBackend {
             .map_err(|_| ComputerError::io("terminal actor dropped reply channel"))?
     }
 
+    async fn watch_task_output(
+        &self,
+        task_id: &str,
+        cursor: usize,
+    ) -> Option<tokio::sync::watch::Receiver<()>> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(TerminalCommand::WatchTaskOutput {
+                task_id: task_id.to_owned(),
+                cursor,
+                reply,
+            })
+            .await
+            .ok()?;
+        rx.await.ok().flatten()
+    }
+
     async fn get_task(&self, task_id: &str) -> Option<TaskSnapshot> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.cmd_tx
@@ -3102,7 +3151,7 @@ async fn drain_remaining_output(process: &mut ProcessState) {
         .await;
         if !collected.is_empty() {
             process.output_buffer.extend_from_slice(&collected);
-            process.total_bytes += collected.len();
+            process.record_output_bytes(collected.len());
             if let Some(ref mut file) = process.file_handle {
                 let _ = file.write_all(&collected).await;
             }
@@ -3122,6 +3171,7 @@ async fn drain_remaining_output(process: &mut ProcessState) {
                             .output_buffer
                             .extend_from_slice(buf.get(..n).unwrap_or(&[]));
                         process.total_bytes += n;
+                        process.output_watch.take();
                         if let Some(ref mut file) = process.file_handle {
                             let _ = file.write_all(buf.get(..n).unwrap_or(&[])).await;
                         }
@@ -3140,6 +3190,7 @@ async fn drain_remaining_output(process: &mut ProcessState) {
                             .output_buffer
                             .extend_from_slice(buf.get(..n).unwrap_or(&[]));
                         process.total_bytes += n;
+                        process.output_watch.take();
                         if let Some(ref mut file) = process.file_handle {
                             let _ = file.write_all(buf.get(..n).unwrap_or(&[])).await;
                         }
@@ -3183,7 +3234,7 @@ async fn take_available_output(process: &mut ProcessState) {
         return;
     }
     process.output_buffer.extend_from_slice(&collected);
-    process.total_bytes += collected.len();
+    process.record_output_bytes(collected.len());
     if let Some(file) = process.file_handle.as_mut() {
         let _ = file.write_all(&collected).await;
     }
@@ -3202,7 +3253,10 @@ fn read_available(reader: &mut (impl tokio::io::AsyncRead + Unpin), out: &mut Ve
 }
 
 #[cfg(windows)]
-fn read_available(reader: &mut (impl std::os::windows::io::AsRawHandle + ?Sized), out: &mut Vec<u8>) {
+fn read_available(
+    reader: &mut (impl std::os::windows::io::AsRawHandle + ?Sized),
+    out: &mut Vec<u8>,
+) {
     let mut buf = [0u8; READ_BUFFER_SIZE];
     loop {
         match try_read_nonblocking(reader, &mut buf) {
@@ -4239,6 +4293,43 @@ mod tests {
 
         assert!(result.combined_output.contains("error"));
         assert_eq!(result.exit_code, Some(0));
+    }
+
+    #[tokio::test]
+    async fn task_output_watch_observes_progress_without_consuming_completion() {
+        let backend = LocalTerminalBackend::new();
+        let dir = tempfile::tempdir().unwrap();
+        let cmd = if cfg!(windows) {
+            "Start-Sleep -Milliseconds 500; Write-Output 'ok'; Start-Sleep -Milliseconds 500"
+        } else {
+            "sleep 0.5; echo ok; sleep 0.5"
+        };
+        let mut request = make_request(cmd);
+        request.working_directory = dir.path().to_path_buf();
+        request.output_file = dir.path().join("task.log");
+        let handle = backend.run_background(request).await.unwrap();
+        let id = &handle.task_id;
+        let mut first = backend.watch_task_output(id, 0).await.unwrap();
+        let mut second = backend.watch_task_output(id, 0).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(12), async {
+            let _ = first.changed().await;
+            let _ = second.changed().await;
+        })
+        .await
+        .unwrap();
+        assert!(backend.watch_task_output(id, 0).await.is_none());
+        let current = backend.get_task(id).await.unwrap();
+        assert!(!current.block_waited);
+        assert!(current.output.contains("ok"));
+        if let Some(mut wake) = backend
+            .watch_task_output(id, current.output_total_bytes)
+            .await
+        {
+            let _ = tokio::time::timeout(Duration::from_secs(12), wake.changed())
+                .await
+                .unwrap();
+        }
+        assert!(!backend.get_task(id).await.unwrap().block_waited);
     }
 
     #[tokio::test]
@@ -6083,12 +6174,11 @@ mod tests {
                 let mut stderr = child.stderr.take();
                 handles.push(tokio::spawn(async move {
                     let mut out = Vec::new();
-                    let timed_out = drain_pipes_nonblocking(
-                        stdout.as_mut(),
-                        stderr.as_mut(),
-                        |chunk| out.extend_from_slice(chunk),
-                    )
-                    .await;
+                    let timed_out =
+                        drain_pipes_nonblocking(stdout.as_mut(), stderr.as_mut(), |chunk| {
+                            out.extend_from_slice(chunk)
+                        })
+                        .await;
                     (timed_out, out)
                 }));
             }

@@ -844,6 +844,16 @@ impl SessionActor {
                     .get(idx)
                     .and_then(|p| p.as_ref())
                     .and_then(|path| file_locks.get(path).cloned());
+                let progress = matches!(
+                    authored_tool_kind,
+                    Some(xai_grok_tools::types::tool::ToolKind::BackgroundTaskAction)
+                )
+                .then(|| self.startup_hints.progress.clone());
+                let edit_attempt = (prepared.tool_name == "search_replace").then(|| {
+                    self.startup_hints
+                        .edit_guard
+                        .attempt(self.current_turn_number.get(), &prepared.tool_name)
+                });
                 let tools_execute_span = tracing::Span::current();
                 async move {
                     let exec_start = std::time::Instant::now();
@@ -886,6 +896,8 @@ impl SessionActor {
                         let workflow_validate_only_param = workflow_validate_only_param.clone();
                         let latest_slot = std::sync::Arc::clone(&latest_slot);
                         let origin = origin.clone();
+                        let edit_attempt = edit_attempt.clone();
+                        let progress = progress.clone();
                         async move {
                             let slot =
                                 xai_grok_tools::types::source_summary::SourceSummarySlot::new();
@@ -902,6 +914,8 @@ impl SessionActor {
                                     &session_id,
                                     origin,
                                     slot,
+                                    edit_attempt,
+                                    progress,
                                 )
                                 .await
                             };
@@ -3020,6 +3034,73 @@ impl SessionActor {
                 had_commit_in_session: false,
             });
     }
+    pub(super) async fn wait_for_task_progress(
+        &self,
+        task_id: &str,
+        wait: xai_grok_tools::implementations::grok_build::progress::Backoff,
+    ) {
+        let signal = self.state.lock().await.message_delivery.interject_signal();
+        let _guard = BlockingWaitGuard::enter(self.tool_context.blocking_wait_depth.clone());
+        tokio::select! {
+            _ = async {
+                if wait.wait().await {
+                    self.merge_task_wake(task_id).await;
+                }
+            } => {}
+            _ = wait_for_wait_interrupt(&self.pending_interjections, &signal) => {}
+        }
+    }
+
+    /// The terminal can close its output watch just before the notification
+    /// bridge enqueues the exit. Deliver that wake with the next sample instead
+    /// of sampling the stale running snapshot and then starting a second turn.
+    async fn merge_task_wake(&self, task_id: &str) {
+        for attempt in 0..=10 {
+            if attempt > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            let mut state = self.state.lock().await;
+            let deferred = state
+                .pending_notifications
+                .iter()
+                .position(|n| n.source.task_id() == task_id);
+            if deferred.is_none()
+                && !state.pending_inputs.iter().any(|item| {
+                    item.input_origin.completion_id() == Some(task_id)
+                })
+            {
+                continue;
+            }
+            let queued = state.sweep_pending_inputs(|item| {
+                item.input_origin.completion_id() == Some(task_id)
+            });
+            if deferred.is_none() && queued.is_empty() {
+                return;
+            }
+            let deferred = deferred.map(|i| state.pending_notifications.remove(i));
+            drop(state);
+            if let Some(item) = queued.first() {
+                // Auto-wake prompt blocks already carry the reminder tag.
+                let text = Self::queue_text_from_blocks(&item.prompt_blocks);
+                self.chat_state_handle
+                    .push_user_message(ConversationItem::system_reminder(text));
+                if let Some(reservations) = &self.tool_context.task_completion_reservations {
+                    for _ in &queued {
+                        reservations.release(task_id);
+                    }
+                }
+            } else if let Some(note) = deferred {
+                self.push_system_reminder(&Self::queue_text_from_blocks(&note.prompt_blocks));
+            }
+            self.mark_completions_reported(&[task_id]).await;
+            return;
+        }
+        // An output change alone does not imply a successful exit.
+        self.push_system_reminder(&format!(
+            "The output or status of background task {task_id} changed since the last snapshot. Check the latest output if needed."
+        ));
+    }
+
     pub(super) async fn handle_bridge_tool_success(
         &self,
         args: BridgeToolSuccess<'_>,
@@ -3060,6 +3141,11 @@ impl SessionActor {
         {
             self.signals_handle().record_bare_echo();
         }
+        if model_output_override.is_none() {
+            self.startup_hints
+                .progress
+                .result(&result.output, self.startup_hints.edit_guard.take_miss());
+        }
         self.record_git_pr_signals(effective_tool_name, &result);
         let path_rewriter = self.path_rewriter();
         let tool_meta = {
@@ -3067,24 +3153,24 @@ impl SessionActor {
             state.mcp_tool_meta.get(effective_tool_name).cloned()
         };
         tool_layer_images.extend(drain_tool_layer_extracted_images(&mut result.output));
+        // Mirror ToolCompleted. ACP presentation can mark a nonzero shell
+        // exit completed or omit the update entirely.
+        if result.output.is_error() {
+            tracing::error!(
+                session_id = %self.session_info.id.0,
+                tool_name = requested_tool_name,
+                effective_tool_name = effective_tool_name,
+                model_id = model_id,
+                error_kind = "tool_output_error",
+                "tool_error: tool_output_error"
+            );
+            self.signals_handle().record_tool_failure(requested_tool_name);
+        } else {
+            self.signals_handle().record_tool_success(requested_tool_name);
+        }
         if let Some(mut tool_update) =
             acp_tool_update(&result.output, call_id, path_rewriter.as_ref(), tool_meta)
         {
-            if tool_update.fields.status == Some(acp::ToolCallStatus::Failed) {
-                tracing::error!(
-                    session_id = %self.session_info.id.0,
-                    tool_name = requested_tool_name,
-                    effective_tool_name = effective_tool_name,
-                    model_id = model_id,
-                    error_kind = "tool_output_error",
-                    "tool_error: tool_output_error"
-                );
-                self.signals_handle()
-                    .record_tool_failure(requested_tool_name);
-            } else {
-                self.signals_handle()
-                    .record_tool_success(requested_tool_name);
-            }
             if matches!(
                 &result.output,
                 xai_grok_tools::types::output::ToolOutput::EnterPlanMode(_)
@@ -3106,9 +3192,6 @@ impl SessionActor {
             tool_update.tool_call_id = tool_call_id.clone();
             self.send_update(acp::SessionUpdate::ToolCallUpdate(tool_update), None)
                 .await;
-        } else {
-            self.signals_handle()
-                .record_tool_success(requested_tool_name);
         }
         if let Some(acp_plan) = acp_plan_update(&result.output) {
             self.send_update(acp::SessionUpdate::Plan(acp_plan), None)
@@ -3146,6 +3229,7 @@ impl SessionActor {
         } else {
             self.render_non_replaced_tool_body(
                 &result.output,
+                call_id,
                 prompt_text,
                 path_rewriter.as_ref(),
                 tool_parsed_args,
@@ -3214,6 +3298,7 @@ impl SessionActor {
     async fn render_non_replaced_tool_body(
         &self,
         output: &ToolsToolOutput,
+        call_id: &str,
         prompt_text: String,
         path_rewriter: Option<&crate::session::acp_conversion::PathRewriter>,
         tool_parsed_args: &serde_json::Value,
@@ -3247,7 +3332,24 @@ impl SessionActor {
             &mut extracted_images,
             tool_layer_images,
         );
-        prompt_text = maybe_rewrite(path_rewriter, extraction.text);
+        // Keep the UI, permission, audit, hook and multimodal paths unchanged.
+        let text = if extracted_images.is_empty()
+            && !self.is_cursor_harness()
+            && self.startup_hints.progress.summary_allowed()
+        {
+            xai_grok_tools::implementations::grok_build::diagnostic::for_model(
+                output,
+                &extraction.text,
+                tool_parsed_args,
+                || crate::session::persistence::session_dir(&self.session_info),
+                call_id,
+                &self.startup_hints.progress,
+            )
+            .unwrap_or(extraction.text)
+        } else {
+            extraction.text
+        };
+        prompt_text = maybe_rewrite(path_rewriter, text);
         if !self.is_cursor_harness()
             && let ToolsToolOutput::ReadFile(ReadFileOutput::ImageContent(ref image_content)) =
                 *output

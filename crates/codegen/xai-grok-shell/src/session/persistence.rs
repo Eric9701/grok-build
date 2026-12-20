@@ -138,12 +138,17 @@ pub fn sanitize_and_cap_title(title: &str) -> Option<String> {
 
 #[derive(Debug, Clone)]
 pub struct PersistenceContentChunk {
+    prompt_id: Option<String>,
     content_chunks: Vec<acp::ContentBlock>,
 }
 
 impl PersistenceContentChunk {
     pub(crate) fn new(content_chunks: Vec<acp::ContentBlock>) -> Self {
-        Self { content_chunks }
+        Self { content_chunks, prompt_id:None }
+    }
+    pub(crate) fn with_prompt(mut self,id:&str)->Self {
+        self.prompt_id=Some(id.to_owned());
+        self
     }
 }
 
@@ -2325,7 +2330,7 @@ impl SessionPersistence {
                         })
                         .collect::<Vec<_>>()
                         .join("\n");
-                    self.summary.update(content_part);
+                    self.summary.update(content_part, &self.info, content_chunks.prompt_id.as_deref());
 
                     // Notify session search index so this turn becomes searchable
                     crate::session::storage::search::notify_session_updated(

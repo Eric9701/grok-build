@@ -1391,6 +1391,9 @@ pub(crate) async fn spawn_session_actor(
     let mut prompt_context = agent.prompt_context().clone();
     prompt_context.normalize_for_persistence();
     save_prompt_context(&session_info, &prompt_context);
+    // Startup hints can be cloned across actors. Never share match failures.
+    startup_hints.edit_guard = Default::default();
+    startup_hints.progress = Default::default();
     let is_subagent_spawn = startup_hints.is_subagent;
     let session_non_interactive = startup_hints.non_interactive;
     install_system_prompt(
@@ -1745,7 +1748,10 @@ pub(crate) async fn spawn_session_actor(
     let resolved_tool_overrides: std::sync::Arc<
         arc_swap::ArcSwapOption<xai_grok_sampling_types::ToolOverrides>,
     > = std::sync::Arc::new(arc_swap::ArcSwapOption::empty());
-    let title_refresh_enabled = effective_config.is_title_refresh_enabled();
+    let (turn_summary_enabled, title_refresh_enabled) = effective_config.session_display_flags(
+        startup_hints.suppress_turn_summary,
+        startup_hints.suppress_title_refresh,
+    );
     let initial_title_refresh_idx =
         crate::session::helpers::session_summary::initial_title_refresh_idx(
             title_refresh_watermark,
@@ -2044,7 +2050,7 @@ pub(crate) async fn spawn_session_actor(
         recap_epoch: std::cell::Cell::new(0),
         turn_summary_task: std::cell::RefCell::new(None),
         turn_summary_generation: std::cell::Cell::new(0),
-        turn_summary_enabled: effective_config.is_turn_summary_enabled(),
+        turn_summary_enabled,
         title_refresh_enabled,
         title_refresh_task: std::cell::RefCell::new(None),
         title_refresh_generation: std::cell::Cell::new(0),
@@ -2356,6 +2362,8 @@ pub(crate) async fn spawn_session_actor(
     }
     let (session_done_tx, session_done_rx) = tokio::sync::oneshot::channel::<()>();
     let spawn_snapshot = crate::session::SpawnSnapshot {
+        turn_summary_enabled,
+        title_refresh_enabled,
         applied_tool_overrides: session.effective_tool_overrides(),
         memory_mode: session.memory.mode(),
     };

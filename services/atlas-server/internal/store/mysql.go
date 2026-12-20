@@ -201,13 +201,19 @@ func (m *MySQLStore) migrateFeatureGroups() error {
 	return nil
 }
 
-// FeatureMask is the caller's permission-group mask. Missing user, group, or column is 0.
+// FeatureMask is the caller's effective feature-group mask. Unassigned users fall back to the enabled
+// default group; explicit disabled/missing groups, missing default, or missing columns read as 0.
 func (m *MySQLStore) FeatureMask(userID string) (int, error) {
 	var mask int
 	err := m.db.QueryRow(
-		`SELECT COALESCE(g.feature_mask, 0)
+		`SELECT CASE
+		        WHEN u.feature_group_id IS NULL OR u.feature_group_id = '' THEN COALESCE(d.feature_mask, 0)
+		        WHEN g.enabled = 1 THEN COALESCE(g.feature_mask, 0)
+		        ELSE 0
+		      END
 		 FROM users u
 		 LEFT JOIN feature_groups g ON g.group_id = u.feature_group_id
+		 LEFT JOIN feature_groups d ON d.is_default = 1 AND d.enabled = 1
 		 WHERE u.user_id = ?`, userID).Scan(&mask)
 	if err == sql.ErrNoRows {
 		return 0, nil

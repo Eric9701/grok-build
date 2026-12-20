@@ -99,6 +99,36 @@ pub(super) fn should_strip_side_call_reasoning(
 }
 
 impl SessionActor {
+    pub(crate) fn inference_call(
+        &self,
+        purpose: &'static str,
+        prompt: Option<&str>,
+    ) -> xai_grok_sampler::inference::Call {
+        use crate::session::persistence::session_dir;
+        let hints = &self.startup_hints;
+        let parent = hints.parent_session_id.as_deref();
+        let dir = match (parent, hints.parent_cwd.as_ref()) {
+            (Some(id), Some(cwd)) => session_dir(&SessionInfo {
+                id: acp::SessionId::new(id.to_owned()),
+                cwd: cwd.to_string_lossy().into_owned(),
+            }),
+            _ => session_dir(&self.session_info),
+        };
+        let root = if hints.is_subagent {
+            hints.inference_parent_prompt.as_deref()
+        } else {
+            prompt
+        };
+        xai_grok_sampler::inference::Call::new(
+            dir,
+            &self.session_info.id.to_string(),
+            parent,
+            prompt,
+            root,
+            purpose,
+        )
+    }
+
     /// Request skeleton for an auxiliary call that replays the parent conversation under the parent's `prompt_cache_key`.
     /// Temperature stays unset: cli-chat-proxy may inject a `thinking` config, and the Messages API then requires temperature == 1.
     pub(crate) fn parent_cached_request(&self, call: AuxCall) -> ConversationRequest {

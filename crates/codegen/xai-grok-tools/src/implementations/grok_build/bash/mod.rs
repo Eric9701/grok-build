@@ -2627,7 +2627,11 @@ mod tests {
         let mut stream = xai_tool_runtime::Tool::execute(
             &tool,
             ctx,
-            make_input("for i in 1 2 3; do echo $i; sleep 0.1; done"),
+            make_input(if cfg!(windows) {
+                "foreach ($i in 1..3) { Write-Output $i; Start-Sleep -Milliseconds 100 }"
+            } else {
+                "for i in 1 2 3; do echo $i; sleep 0.1; done"
+            }),
         )
         .await;
 
@@ -2672,7 +2676,11 @@ mod tests {
         let mut stream = xai_tool_runtime::Tool::execute(
             &tool,
             test_ctx(resources.into_shared()),
-            make_input("for i in 1 2 3; do echo $i; sleep 0.1; done"),
+            make_input(if cfg!(windows) {
+                "foreach ($i in 1..3) { Write-Output $i; Start-Sleep -Milliseconds 100 }"
+            } else {
+                "for i in 1 2 3; do echo $i; sleep 0.1; done"
+            }),
         )
         .await;
 
@@ -2721,9 +2729,11 @@ mod tests {
         let mut stream = xai_tool_runtime::Tool::execute(
             &tool,
             test_ctx(resources.into_shared()),
-            make_input(
-                "for i in $(seq 1 60); do printf 'LINE%03d-XXXXXXXXXXXXXXXXXXXX\\n' \"$i\"; sleep 0.03; done",
-            ),
+            make_input(if cfg!(windows) {
+                "foreach ($i in 1..60) { Write-Output ('LINE{0:D3}-XXXXXXXXXXXXXXXXXXXX' -f $i); Start-Sleep -Milliseconds 30 }"
+            } else {
+                "for i in $(seq 1 60); do printf 'LINE%03d-XXXXXXXXXXXXXXXXXXXX\\n' \"$i\"; sleep 0.03; done"
+            }),
         )
         .await;
 
@@ -2825,7 +2835,11 @@ mod tests {
         // Fast-exiting command that emits its full output in one burst —
         // exercises the "drained after the last periodic chunk" path that the
         // bug missed. ASCII so lossy UTF-8 conversion is exact.
-        let cmd = "printf 'tail-bytes-after-final-tick\\n'";
+        let cmd = if cfg!(windows) {
+            "Write-Output 'tail-bytes-after-final-tick'"
+        } else {
+            "printf 'tail-bytes-after-final-tick\\n'"
+        };
         let mut stream = xai_tool_runtime::Tool::execute(
             &tool,
             test_ctx(resources.into_shared()),

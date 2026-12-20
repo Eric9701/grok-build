@@ -599,6 +599,18 @@ pub struct FeedbackContext {
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StartupHints {
+    #[serde(skip)]
+    pub edit_guard: xai_grok_tools::implementations::grok_build::search_replace::EditGuard,
+    #[serde(skip)]
+    pub progress: xai_grok_tools::implementations::grok_build::progress::Probe,
+    // Read only from session metadata. A shared leader's initialize hints
+    // may belong to a different client.
+    #[serde(skip)]
+    pub suppress_turn_summary: bool,
+    #[serde(skip)]
+    pub suppress_title_refresh: bool,
+    #[serde(skip)]
+    pub requested_max_turns: Option<u32>,
     #[serde(default)]
     pub non_interactive: bool,
     /// Leading conversation items to preserve verbatim across compaction (the immutable head).
@@ -612,6 +624,8 @@ pub struct StartupHints {
     /// Emitted as `parent_agent_id` on the turn span for trace attribution.
     #[serde(default)]
     pub parent_session_id: Option<String>,
+    #[serde(skip)]
+    pub inference_parent_prompt: Option<String>,
     /// The task's `subagent_type` when this session is a subagent child, put on hook payloads for attribution.
     /// It matches the `SubagentStart`/`SubagentStop` events the parent emits, which also key off the task type, not the resolved agent name.
     #[serde(default)]

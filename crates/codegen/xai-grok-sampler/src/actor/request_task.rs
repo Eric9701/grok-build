@@ -76,6 +76,7 @@ enum AttemptOutcome {
 ///
 /// Returns the request id so the actor can clean it up from `active_requests` via [`tokio::task::JoinSet::join_next`].
 pub(crate) async fn run_request_task(
+    trace: Option<crate::inference::Call>,
     request_id: RequestId,
     request: ConversationRequest,
     config: SamplerConfig,
@@ -139,17 +140,27 @@ pub(crate) async fn run_request_task(
 
         // Once the resample budget is spent, the attempt runs with the abort disarmed so it can complete and be accepted as-is
         let doom_check = doom_policy.filter(|_| doom_retry_count < doom_max_retries);
-        let outcome = run_one_attempt(
-            &client,
-            request.clone(),
-            request_id.clone(),
-            idle_timeout,
-            &event_tx,
-            &cancel_token,
-            doom_check,
-            Arc::clone(&output_observed),
+        let outcome = crate::inference::measure(
+            trace.clone(),
+            run_one_attempt(
+                &client,
+                request.clone(),
+                request_id.clone(),
+                idle_timeout,
+                &event_tx,
+                &cancel_token,
+                doom_check,
+                Arc::clone(&output_observed),
+            )
+            .instrument(sampling_span.clone()),
+            |result| match result {
+                AttemptOutcome::Completed { .. } => "success",
+                AttemptOutcome::Empty { .. } => "empty",
+                AttemptOutcome::Cancelled => "cancelled",
+                AttemptOutcome::Failed { .. } => "failed",
+                AttemptOutcome::InitFailed { .. } => "init_failed",
+            },
         )
-        .instrument(sampling_span.clone())
         .await;
 
         let effective_max_retries =
@@ -750,6 +761,12 @@ async fn drive_l2(
                     });
                 }
                 Some(other) => {
+                    match &other {
+                        SamplingEvent::ChannelToken {channel: crate::events::SamplingChannel::Text,..} => crate::inference::output(false),
+                        SamplingEvent::ChannelToken {channel: crate::events::SamplingChannel::Reasoning,..} => crate::inference::reasoning(),
+                        SamplingEvent::ToolCallDelta {..} => crate::inference::output(true),
+                        _ => {}
+                    }
                     if matches!(
                         other,
                         SamplingEvent::FirstToken { .. }
@@ -921,10 +938,11 @@ fn emit_retrying(
 /// must pick a label instead of falling through.
 fn strip_reason_for_image_error(err: &SamplingError) -> StripReason {
     match err {
-        SamplingError::Api { status, message, .. }
-            if status.as_u16() == 400
-                && err.is_image_processing_error()
-                && message.contains("messages.content.type") =>
+        SamplingError::Api {
+            status, message, ..
+        } if status.as_u16() == 400
+            && err.is_image_processing_error()
+            && message.contains("messages.content.type") =>
         {
             StripReason::UnsupportedContentType
         }

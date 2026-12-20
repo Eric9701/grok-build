@@ -1,0 +1,112 @@
+{
+  "schemaVersion": 1,
+  "description": "Synthetic IDs and aggregate observations only. Null means missing evidence. Never sum overlapping exports.",
+  "samples": [
+    {
+      "sample": "D",
+      "app": "chat-1",
+      "agent": "agent-a",
+      "loopIndex": [
+        613,
+        663
+      ],
+      "assistantMessages": 122,
+      "toolCalls": 134,
+      "usage": null,
+      "classification": "partial_tail"
+    },
+    {
+      "sample": "B",
+      "app": "chat-1",
+      "agent": "agent-a",
+      "assistantToolMessages": 68,
+      "toolCalls": 77,
+      "usage": null,
+      "classification": "in_progress"
+    },
+    {
+      "sample": "A",
+      "app": "chat-1",
+      "agent": "agent-b",
+      "usage": {
+        "calls": 20,
+        "inputTotal": 1644006,
+        "cacheRead": 1485484
+      },
+      "toolResults": 37,
+      "toolCharacters": 369264,
+      "largeResultCharacters": 308828,
+      "classification": "new_generation"
+    },
+    {
+      "sample": "E",
+      "app": "chat-2",
+      "agent": "agent-c",
+      "usage": {
+        "calls": 1045,
+        "inputTotal": 244348771,
+        "cacheRead": 220787520
+      },
+      "turnRows": 55,
+      "nonZeroInputRows": 48,
+      "peakCalls": 248,
+      "classification": "snapshot"
+    },
+    {
+      "sample": "C",
+      "app": "chat-2",
+      "agent": null,
+      "usage": null,
+      "toolRows": 1310,
+      "compactionMarkers": 15,
+      "classification": "no_agent_binding"
+    },
+    {
+      "sample": "F",
+      "app": "chat-3",
+      "agent": "agent-d",
+      "usage": {
+        "calls": 92,
+        "inputTotal": 5705694,
+        "cacheRead": 5487180
+      },
+      "mainCalls": [
+        32,
+        47
+      ],
+      "replacementAttempts": 21,
+      "missingText": 13,
+      "identicalFailures": 6,
+      "classification": "unattributed_delta"
+    },
+    {
+      "sample": "T-46",
+      "app": "chat-4",
+      "agent": "agent-e",
+      "usage": {
+        "calls": 99,
+        "inputTotal": 8863427,
+        "cacheRead": 538487
+      },
+      "prompts": 5,
+      "toolTransitions": 94,
+      "promptTransitions": 4,
+      "reportCharacters": 36830,
+      "propertyCharacters": 34978,
+      "classification": "main_chain_explained"
+    }
+  ],
+  "expect": {
+    "apps": 4,
+    "knownAgents": 5,
+    "missingUsage": [
+      "D",
+      "B",
+      "C"
+    ],
+    "unattributedCalls": {
+      "F": 13
+    },
+    "confirmedRepeatedInference": null
+  }
+}

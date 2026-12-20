@@ -39,6 +39,8 @@ pub(super) async fn dispatch_tool(
         session_id,
         origin,
         xai_grok_tools::types::source_summary::SourceSummarySlot::new(),
+        None,
+        None,
     )
     .await
 }
@@ -49,6 +51,8 @@ pub(super) async fn dispatch_observed(
     session_id: &str,
     origin: xai_grok_tools::types::tool_call_origin::ToolCallOrigin,
     slot: xai_grok_tools::types::source_summary::SourceSummarySlot,
+    edit_attempt: Option<xai_grok_tools::implementations::grok_build::search_replace::EditAttempt>,
+    progress: Option<xai_grok_tools::implementations::grok_build::progress::Probe>,
 ) -> Result<ToolRunResult, xai_tool_runtime::ToolError> {
     let mut ctx = xai_tool_runtime::ToolCallContext::new(
         xai_tool_protocol::ToolCallId::new(prepared.tool_call_id.0.as_ref())
@@ -56,6 +60,12 @@ pub(super) async fn dispatch_observed(
     );
     ctx.insert(origin);
     ctx.insert(slot);
+    if let Some(probe) = progress {
+        ctx.insert(probe);
+    }
+    if let Some(edit) = edit_attempt {
+        ctx.insert(edit);
+    }
     workspace_ops
         .call_tool_with_context(
             &prepared.tool_name,

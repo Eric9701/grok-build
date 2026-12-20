@@ -2416,6 +2416,16 @@ impl Config {
     pub(crate) fn is_session_recap_enabled(&self) -> bool {
         self.is_feature_enabled(Feature::SessionRecap)
     }
+    /// Resolve title inheritance against the original feature value. Desktop
+    /// suppression can only remove optional work, never override managed pins.
+    pub(crate) fn session_display_flags(&self, suppress_summary: bool, suppress_title: bool) -> (bool, bool) {
+        let summary = self.is_turn_summary_enabled();
+        let title = self.is_title_refresh_enabled();
+        (
+            summary && (!suppress_summary || self.requirements.pinned_feature(Feature::TurnSummary).is_some()),
+            title && (!suppress_title || self.requirements.title_refresh.pinned().is_some()),
+        )
+    }
     pub(crate) fn is_turn_summary_enabled(&self) -> bool {
         self.is_feature_enabled(Feature::TurnSummary)
     }

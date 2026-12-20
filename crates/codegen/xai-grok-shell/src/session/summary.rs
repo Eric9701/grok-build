@@ -44,7 +44,12 @@ impl SummaryGenerator {
     /// Generate a session summary from the first content chunk.
     /// Idle: checks disk for an existing summary, spawns a background task for LLM title generation so the persistence actor is not blocked.
     /// Empty content is skipped (stays Idle) so the next chunk can retry.
-    pub(crate) fn update(&mut self, content: String) {
+    pub(crate) fn update(
+        &mut self,
+        content: String,
+        info: &crate::session::info::Info,
+        prompt: Option<&str>,
+    ) {
         match self.state {
             State::Done => {}
             State::Idle => {
@@ -60,11 +65,20 @@ impl SummaryGenerator {
                 let sampling_client = self.config.sampling_client.clone();
                 let model = self.config.model.clone();
                 let persistence_tx = self.config.persistence_tx.clone();
+                let call = xai_grok_sampler::inference::Call::new(
+                    crate::session::persistence::session_dir(info),
+                    &info.id.to_string(),
+                    None,
+                    prompt,
+                    prompt,
+                    "initial_title",
+                );
 
                 // A background task runs the LLM call so the persistence actor keeps processing messages (updates, flushes)
                 tokio::spawn(async move {
                     let mut title =
-                        generate_session_summary(content.clone(), sampling_client, &model).await;
+                        generate_session_summary(content.clone(), sampling_client, &model, call)
+                            .await;
                     if title.trim().is_empty() {
                         title =
                             crate::session::helpers::session_summary::title_fallback_from_user_text(

@@ -108,6 +108,10 @@ pub(super) async fn watch_for_exit(
                 .await
                 {
                     PollStep::Output(output) => {
+                        // Reuse the output probe already issued by the recorder.
+                        if let Some(task)=tasks.lock().unwrap().get_mut(&task_id){
+                            task.observe_output(&output.output);
+                        }
                         if let Err(e) = recorder.append(&output.output).await {
                             tracing::debug!(task_id, error = %e, "output recorder append failed; retrying next poll");
                         }

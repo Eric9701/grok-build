@@ -1226,6 +1226,7 @@ const PLUGIN_DIR_LEADER_WARNING: &str = "atlas: --plugin-dir is ignored in leade
 #[tracing::instrument(level = "debug", skip_all)]
 async fn run_agent_command(
     agent_args: Box<xai_grok_pager::app::AgentArgs>,
+    max_turns: Option<u32>,
     permission_mode_flag: Option<String>,
     trust: bool,
     no_auto_update: bool,
@@ -1308,6 +1309,11 @@ async fn run_agent_command(
         .map_err(|e| anyhow::anyhow!("Failed to load config: {}", e))?;
     let mut agent_config = AgentConfig::new_from_toml_cfg(&raw_config)
         .map_err(|e| anyhow::anyhow!("Failed to create agent config: {}", e))?;
+    // This config owns the standalone stdio runtime. Never change a shared
+    // leader's process defaults on behalf of an attaching client.
+    if is_stdio {
+        agent_config.cli_agent_overrides.max_turns = max_turns;
+    }
     agent_config.default_model_override = agent_args.model.clone();
     agent_config.reasoning_effort_override = agent_args
         .reasoning_effort
@@ -2247,6 +2253,7 @@ async fn async_main(mut args: PagerArgs) -> Result<()> {
                 enforce_version_policy_or_exit();
                 return run_agent_command(
                     agent_args,
+                    args.max_turns,
                     args.permission_mode_flag.clone(),
                     args.trust,
                     args.no_auto_update,
@@ -2855,6 +2862,26 @@ async fn signal_leaders_to_relaunch(installed_version: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn desktop_stdio_turn_limit_is_a_positive_top_level_option() {
+        for (flags, expected) in [
+            (vec![], None),
+            (vec!["--max-turns", "1"], Some(1)),
+            (vec!["--max-turns", "2"], Some(2)),
+        ] {
+            let mut argv = vec!["atlas"];
+            argv.extend(flags);
+            argv.extend(["agent", "--no-leader", "stdio"]);
+            let args = PagerArgs::try_parse_from(argv).unwrap();
+            assert_eq!(args.max_turns, expected);
+            assert!(matches!(args.command, Some(Command::Agent(a)) if a.no_leader && matches!(a.mode, Some(AgentCmd::Stdio))));
+        }
+        for invalid in ["0", "-1", "abc"] {
+            assert!(PagerArgs::try_parse_from([
+                "atlas", "--max-turns", invalid, "agent", "--no-leader", "stdio"
+            ]).is_err());
+        }
+    }
     #[test]
     fn embedded_agent_commands_heal_managed_policy_before_sandboxing() {
         for args in [

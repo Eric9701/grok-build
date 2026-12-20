@@ -932,6 +932,32 @@ fn read_session_or_init_meta_str_ignores_non_string_values() {
     );
 }
 #[test]
+fn desktop_token_controls_are_versioned_and_session_local() {
+    let meta = serde_json::json!({"atlasTokenControls": {
+        "version": 1, "maxTurns": 2, "suppressTurnSummary": true
+    }});
+    let session = startup_hints_from_meta(meta.as_object(), None);
+    assert_eq!(session.requested_max_turns, Some(2));
+    assert!(session.suppress_turn_summary);
+    assert!(!session.suppress_title_refresh);
+    let cfg = crate::agent::config::Config::default();
+    let baseline = cfg.session_display_flags(false, false);
+    assert_eq!(cfg.session_display_flags(true, false), (false, baseline.1));
+    assert_eq!(cfg.session_display_flags(true, true), (false, false));
+    let other = startup_hints_from_meta(None, meta.as_object());
+    assert!(!other.suppress_turn_summary);
+    assert_eq!(other.requested_max_turns, None);
+    for value in [
+        serde_json::json!({"version": 2, "maxTurns": 1, "suppressTitleRefresh": true}),
+        serde_json::json!({"version": 1, "maxTurns": 0, "suppressTitleRefresh": "yes"}),
+    ] {
+        let m = serde_json::json!({"atlasTokenControls": value});
+        let hints = startup_hints_from_meta(m.as_object(), None);
+        assert_eq!(hints.requested_max_turns, None);
+        assert!(!hints.suppress_title_refresh);
+    }
+}
+#[test]
 fn startup_hints_from_meta_prefers_session_request_over_init() {
     let session = serde_json::json!({
         "startupHints": { "nonInteractive": true, "deliveryTools": ["srv__post"] }
@@ -1191,6 +1217,8 @@ fn make_test_handle(
         max_turns: None,
         resolved_tool_overrides: std::sync::Arc::new(arc_swap::ArcSwapOption::empty()),
         spawn_snapshot: crate::session::SpawnSnapshot {
+            turn_summary_enabled: false,
+            title_refresh_enabled: false,
             applied_tool_overrides: None,
             memory_mode: None,
         },

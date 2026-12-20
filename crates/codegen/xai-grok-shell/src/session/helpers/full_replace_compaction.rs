@@ -49,6 +49,7 @@ impl SamplerState {
 /// Holds the per-call request context the trait call does not carry (tools, client, session, config).
 /// The engine's prompt equals what [`build_compaction_chat_history`] appends, and the short-prompt harness needs a variant the engine can't produce.
 pub(crate) struct ShellCompactionSampler {
+    call: xai_grok_sampler::inference::Call,
     use_short_prompt: bool,
     user_context: Option<String>,
     tools: Vec<ToolSpec>,
@@ -70,6 +71,7 @@ pub(crate) struct ShellCompactionSampler {
 impl ShellCompactionSampler {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
+        call: xai_grok_sampler::inference::Call,
         use_short_prompt: bool,
         user_context: Option<String>,
         tools: Vec<ToolSpec>,
@@ -84,6 +86,7 @@ impl ShellCompactionSampler {
         cancel: tokio_util::sync::CancellationToken,
     ) -> Self {
         Self {
+            call,
             use_short_prompt,
             user_context,
             tools,
@@ -131,20 +134,23 @@ impl CompactionSampler for ShellCompactionSampler {
         );
         self.state.lock().unwrap().record_attempt(&chat_history);
 
-        match generate_session_compact(
-            chat_history,
-            self.compaction_tool_tokens,
-            self.tools.clone(),
-            self.hosted_tools.clone(),
-            self.client.clone(),
-            self.session_id.clone(),
-            &self.sampling_config,
-            self.idle_timeout,
-            self.wall_clock_budget_secs,
-            self.tool_choice,
-            &self.cancel,
-        )
-        .await
+        match self
+            .call
+            .clone()
+            .collect(generate_session_compact(
+                chat_history,
+                self.compaction_tool_tokens,
+                self.tools.clone(),
+                self.hosted_tools.clone(),
+                self.client.clone(),
+                self.session_id.clone(),
+                &self.sampling_config,
+                self.idle_timeout,
+                self.wall_clock_budget_secs,
+                self.tool_choice,
+                &self.cancel,
+            ))
+            .await
         {
             Ok(output) => {
                 let response = output.content.clone();

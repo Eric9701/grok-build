@@ -154,20 +154,22 @@ impl SessionActor {
             .wall_clock_budget_secs;
         let hosted_tools = self.hosted_tools_for_turn();
         let (cancel, _cancel_scope) = self.compaction.cancel.enter();
-        match generate_session_compact(
-            history,
-            compaction_tool_tokens,
-            tools,
-            hosted_tools,
-            client,
-            self.session_info.id.clone(),
-            &sampling_config,
-            self.inference_idle_timeout,
-            wall_clock_budget_secs,
-            self.compaction.tool_choice,
-            &cancel,
-        )
-        .await
+        match self
+            .inference_call("compaction", None)
+            .collect(generate_session_compact(
+                history,
+                compaction_tool_tokens,
+                tools,
+                hosted_tools,
+                client,
+                self.session_info.id.clone(),
+                &sampling_config,
+                self.inference_idle_timeout,
+                wall_clock_budget_secs,
+                self.compaction.tool_choice,
+                &cancel,
+            ))
+            .await
         {
             Ok(out) => Some(out),
             Err(e) => {
@@ -1126,7 +1128,9 @@ impl SessionActor {
             .borrow()
             .compaction_policy()
             .wall_clock_budget_secs;
+        let prompt = self.current_prompt_id.lock().ok().and_then(|p| p.clone());
         let sampler = crate::session::helpers::full_replace_compaction::ShellCompactionSampler::new(
+            self.inference_call("compaction", prompt.as_deref()),
             use_short_prompt,
             user_context.clone(),
             compaction_tools.clone(),

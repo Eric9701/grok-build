@@ -840,6 +840,8 @@ impl SessionActor {
         let model_id = self.current_model_id().await;
         let turn_number = self.chat_state_handle.get_prompt_index().await as u64;
         self.current_turn_number.set(turn_number);
+        self.startup_hints.edit_guard.begin_prompt(turn_number);
+        self.startup_hints.progress.reset();
         self.long_reasoning_turn_state
             .lock()
             .begin_turn(turn_number, model_id.clone());
@@ -1070,6 +1072,16 @@ impl SessionActor {
             } else {
                 (query, Vec::new())
             };
+            self.startup_hints.progress.set_summary_allowed(
+                !verbatim
+                    && matches!(
+                        std::env::var("GROK_TOOL_OUTPUT_MODE").as_deref(),
+                        Ok("structured" | "observe")
+                    )
+                    && xai_grok_tools::implementations::grok_build::diagnostic::allow_summary(
+                        &query,
+                    ),
+            );
             let assembled = crate::session::prompt_parser::ParsedPrompt::assemble_parts_with_skills(
                 &context,
                 &query,
@@ -1104,9 +1116,9 @@ impl SessionActor {
             let _ = self
                 .notifications
                 .persistence_tx
-                .send(PersistenceMsg::ContentChunk(PersistenceContentChunk::new(
-                    prompt_blocks.to_vec(),
-                )));
+                .send(PersistenceMsg::ContentChunk(
+                    PersistenceContentChunk::new(prompt_blocks.to_vec()).with_prompt(prompt_id),
+                ));
             let model_id = self
                 .chat_state_handle
                 .get_sampling_config()
@@ -1290,10 +1302,11 @@ impl SessionActor {
             &self.models_manager.models(),
             &turn_model_id,
         );
-        let turn_model_routing_for_report = crate::agent::remote_config::routing_name_for_task_report(
-            &self.models_manager.models(),
-            &turn_model_id,
-        );
+        let turn_model_routing_for_report =
+            crate::agent::remote_config::routing_name_for_task_report(
+                &self.models_manager.models(),
+                &turn_model_id,
+            );
         let doom_event_model = turn_model_id.clone();
         let turn_timer = std::time::Instant::now();
         turn_completion_emitter.begin_turn_work(turn_model_id.clone(), turn_timer);
@@ -2569,10 +2582,8 @@ impl SessionActor {
             .or_else(|| endpoints.deployment_key.clone());
         let alpha_test_key = None;
         let agent_name = self.agent.borrow().name().to_string();
-        let subagent_type = main_turn_task_report_subagent_type(
-            &agent_name,
-            *self.turn_prompt_mode.lock(),
-        );
+        let subagent_type =
+            main_turn_task_report_subagent_type(&agent_name, *self.turn_prompt_mode.lock());
         let description = {
             let first_line = prompt_text
                 .lines()
@@ -2888,6 +2899,7 @@ impl SessionActor {
         let mut turn_tools_called: Vec<String> = Vec::new();
         let mut tool_turn_count: usize = 1;
         let mut loop_index: u32 = 0;
+        let mut logical_call = None;
         let mut identical_tool_calls = IdenticalToolCallRun::default();
         let mut todo_gate_fires: u32 = 0;
         let mut length_salvage_streak = LengthSalvageStreak::default();
@@ -3011,7 +3023,9 @@ impl SessionActor {
                 self.push_system_reminder(&reminder);
             }
             if !salvage.awaiting_continuation() {
-                self.drain_interjections_at_safe_point().await;
+                if self.drain_interjections_at_safe_point().await {
+                    self.startup_hints.progress.reset();
+                }
                 self.flush_pending_skill_reminders().await;
                 self.inject_pending_monitor_events().await;
             }
@@ -3054,7 +3068,7 @@ impl SessionActor {
                 && !turn_parked.is_parked()
                 && !salvage.awaiting_continuation()
                 && let Some(trigger_info) = self.check_auto_compact_needed().await
-                && let Err(e) = self.run_compact_only(trigger_info, false).await
+                && let Err(e) = Box::pin(self.run_compact_only(trigger_info, false)).await
             {
                 tracing::error!(error = %e, "Pre-sampling auto-compaction failed");
                 if Self::is_auth_compact_error(&e) {
@@ -3230,8 +3244,22 @@ impl SessionActor {
             let requested_model =
                 crate::session::telemetry::requested_model_snapshot(request.model.as_deref());
             let model_timer = std::time::Instant::now();
-            let model_sampler_outcome = self
-                .run_turn_via_sampler(
+            let call = logical_call
+                .get_or_insert_with(|| {
+                    let purpose = if self.startup_hints.is_subagent {
+                        "subagent"
+                    } else {
+                        "main"
+                    };
+                    self.inference_call(purpose, Some(req_id)).observe_history(&request)
+                })
+                .clone();
+            if let Some(notice) = call.take_budget_notice() {
+                self.send_slash_command_output(&notice).await;
+            }
+            // Pin the large sampler future before entering the task-local scope.
+            let model_sampler_outcome = call.clone()
+                .scope(Box::pin(self.run_turn_via_sampler(
                     request.clone(),
                     &mut rate_limit_waits,
                     TransientRetryState {
@@ -3242,10 +3270,14 @@ impl SessionActor {
                     },
                     salvage.awaiting_continuation(),
                     turn_parked,
-                )
+                )))
                 .await;
             let (response, latency) = match model_sampler_outcome {
                 Ok(SamplerTurnOutcome::Response(r, latency)) => {
+                    logical_call = None;
+                    self.startup_hints
+                        .edit_guard
+                        .step(self.current_turn_number.get());
                     salvage.response_arrived();
                     (r, latency)
                 }
@@ -3998,11 +4030,16 @@ impl SessionActor {
                     },
                 )
                 .await;
+            self.startup_hints.progress.begin(tool_call_responses.len());
             let execute_tool_calls_result = {
                 let _tool_phase = turn_phases.begin_tool_blocking();
                 self.execute_tool_calls(tool_call_responses, requested_model)
                     .await
             };
+            let paired = matches!(&execute_tool_calls_result, Ok(ToolLoop::Continue));
+            if !paired {
+                self.startup_hints.progress.reset();
+            }
             match execute_tool_calls_result {
                 Ok(ToolLoop::PermissionReject { tool_name, reason }) => {
                     return Ok(TurnOutcome::Cancelled {
@@ -4045,10 +4082,52 @@ impl SessionActor {
                 return Ok(TurnOutcome::MaxTurnsReached { limit });
             }
             tool_turn_count = next_turn;
+            // Pair the whole batch and honor the explicit limit before any
+            // backoff or remediation. A new instruction invalidates the run.
+            use xai_grok_tools::implementations::grok_build::progress::Action;
+            if !self.pending_interjections.is_empty() {
+                self.startup_hints.progress.reset();
+            }
+            let decision = self.startup_hints.progress.finish(&step_signature);
+            for event in self.startup_hints.progress.take_observations() {
+                call.protection(event);
+            }
+            match decision {
+                Action::Backoff { task_id, wait } => {
+                    call.protection("poll_wait_started");
+                    Box::pin(self.wait_for_task_progress(&task_id, wait)).await;
+                }
+                Action::Nudge
+                    if identical_tool_calls.run_len
+                        < NUDGE_AFTER_IDENTICAL_PROBLEMATIC_TOOL_CALLS =>
+                {
+                    call.protection("progress_nudged");
+                    self.push_system_reminder("The last 12 steps returned repeated evidence. Change the approach, inspect a smaller range or use a blocking wait. If blocked, explain what you need instead of repeating the operation.");
+                }
+                Action::Stop => {
+                    call.protection("progress_stopped");
+                    let reason = "本轮已暂停。最近 24 步反复尝试同样的编辑，目标文件中的原文仍然没有匹配。已保留之前的修改，未终止后台进程。请核对原文或指定新的替换范围后继续。";
+                    self.send_slash_command_output(reason).await;
+                    self.finalize_turn_bookkeeping(
+                        req_id,
+                        std::mem::take(&mut turn_span_totals),
+                        turn_sampling,
+                    )
+                    .await;
+                    return Ok(TurnOutcome::Cancelled {
+                        category: None,
+                        context: Some(crate::session::commands::CancellationContext {
+                            reason: Some(reason.to_string()),
+                            ..Default::default()
+                        }),
+                    });
+                }
+                _ => {}
+            }
             if self.tool_context.task_output_token_budget.is_none()
                 && let Some(trigger_info) = self.check_preflight_overflow().await
             {
-                if let Err(e) = self.run_compact_only(trigger_info, false).await {
+                if let Err(e) = Box::pin(self.run_compact_only(trigger_info, false)).await {
                     tracing::error!(error = %e, "Preflight overflow compaction failed");
                     if Self::is_auth_compact_error(&e) {
                         return Err(self.surface_compact_auth_failure(e).await);

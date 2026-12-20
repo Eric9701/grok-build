@@ -164,19 +164,23 @@ impl SessionActor {
         // /btw adds its own bounded transient-failure retry (the policy and predicate above)
         use backon::Retryable as _;
         let attempts = std::cell::Cell::new(1u32);
-        let result =
-            (|| sampling_client.conversation_collect(build_side_question_attempt(&base_request)))
-                .retry(side_question_retry_policy())
-                .when(should_retry_side_question)
-                .notify(|e: &SamplingError, backoff: std::time::Duration| {
-                    attempts.set(attempts.get() + 1);
-                    tracing::warn!(
-                        backoff_ms = backoff.as_millis() as u64,
-                        error = %e,
-                        "side question transient failure; retrying"
-                    );
-                })
-                .await;
+        let call = self.inference_call("side_question", None);
+        let result = (|| {
+            call.clone().collect(
+                sampling_client.conversation_collect(build_side_question_attempt(&base_request)),
+            )
+        })
+        .retry(side_question_retry_policy())
+        .when(should_retry_side_question)
+        .notify(|e: &SamplingError, backoff: std::time::Duration| {
+            attempts.set(attempts.get() + 1);
+            tracing::warn!(
+                backoff_ms = backoff.as_millis() as u64,
+                error = %e,
+                "side question transient failure; retrying"
+            );
+        })
+        .await;
 
         match result {
             Ok(response) => {
@@ -352,7 +356,11 @@ impl SessionActor {
         // The artifact records the exact model-facing items after trust projection; the canonical conversation state remains raw
         let chat_history_for_artifact = request.items.clone();
 
-        let response = match setup.client.conversation_collect(request).await {
+        let response = match self
+            .inference_call("recap", None)
+            .collect(setup.client.conversation_collect(request))
+            .await
+        {
             Ok(r) => r,
             Err(e) => {
                 tracing::warn!(error = %e, "recap: model call failed");
@@ -614,8 +622,14 @@ impl SessionActor {
         };
 
         // Collect via the client so the LengthPolicy gate applies: a suggestion truncated at the 50-token cap must not become ghost text
-        match sampling_client
-            .conversation_collect_with_idle_timeout(request, std::time::Duration::from_secs(5))
+        match self
+            .inference_call("suggestion", None)
+            .collect(
+                sampling_client.conversation_collect_with_idle_timeout(
+                    request,
+                    std::time::Duration::from_secs(5),
+                ),
+            )
             .await
         {
             Ok(response) => {
@@ -775,7 +789,11 @@ impl SessionActor {
             });
         };
 
-        let response = match sampling_client.conversation_collect(request).await {
+        let response = match self
+            .inference_call("prompt_suggestion", None)
+            .collect(sampling_client.conversation_collect(request))
+            .await
+        {
             Ok(r) => r,
             Err(e) => {
                 tracing::debug!(error = %e, "prompt suggest inference failed");

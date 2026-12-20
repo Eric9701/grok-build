@@ -24,6 +24,7 @@ pub(super) struct SnapshotOutput {
 }
 
 pub(super) struct TrackedTask {
+    output_watch: Option<(usize, tokio::sync::watch::Sender<()>)>,
     command: String,
     display_command: Option<String>,
     cwd: String,
@@ -52,6 +53,7 @@ pub(super) struct TrackedTask {
 impl Default for TrackedTask {
     fn default() -> Self {
         Self {
+            output_watch: None,
             command: String::new(),
             display_command: None,
             cwd: String::new(),
@@ -76,7 +78,16 @@ impl Default for TrackedTask {
 }
 
 impl TrackedTask {
+    pub(super) fn observe_output(&mut self, output: &str) {
+        if let Some((cursor, _)) = &self.output_watch
+            && *cursor != xai_grok_tools::computer::types::task_output_cursor(0, output)
+        {
+            self.output_watch.take();
+        }
+    }
+
     pub(super) fn mark_completed(&mut self, out: SnapshotOutput) {
+        self.output_watch.take();
         self.completed = true;
         self.end_time = Some(std::time::SystemTime::now());
         self.exit_code = out.exit_code;
@@ -173,6 +184,32 @@ pub struct AcpTerminalAdapter {
     gateway: GatewaySender,
     session_id: acp::SessionId,
     tasks: TaskMap,
+}
+
+#[cfg(test)]
+mod task_output_watch_tests {
+    use super::*;
+    #[test]
+    fn same_length_changed_tail_and_exit_release_watchers() {
+        let mut task = TrackedTask::default();
+        let (tx, rx) = tokio::sync::watch::channel(());
+        let cursor = xai_grok_tools::computer::types::task_output_cursor(0, "abc");
+        task.output_watch = Some((cursor, tx));
+        task.observe_output("abc");
+        assert_eq!(rx.has_changed().ok(), Some(false));
+        task.observe_output("xyz");
+        assert!(rx.has_changed().is_err());
+        let (tx, rx) = tokio::sync::watch::channel(());
+        task.output_watch = Some((cursor, tx));
+        task.mark_completed(SnapshotOutput {
+            output: String::new(),
+            truncated: false,
+            exit_code: Some(0),
+            signal: None,
+        });
+        assert!(rx.has_changed().is_err());
+        assert!(!task.block_waited);
+    }
 }
 
 impl AcpTerminalAdapter {
@@ -344,6 +381,26 @@ impl TerminalBackend for AcpTerminalAdapter {
             output_file,
             pid: None,
         })
+    }
+
+    async fn watch_task_output(
+        &self,
+        task_id: &str,
+        cursor: usize,
+    ) -> Option<tokio::sync::watch::Receiver<()>> {
+        let mut tasks = self.tasks.lock().ok()?;
+        let task = tasks.get_mut(task_id)?;
+        if task.completed {
+            return None;
+        }
+        if task
+            .output_watch
+            .as_ref()
+            .is_none_or(|(previous, _)| *previous != cursor)
+        {
+            task.output_watch = Some((cursor, tokio::sync::watch::channel(()).0));
+        }
+        Some(task.output_watch.as_ref()?.1.subscribe())
     }
 
     async fn get_task(&self, task_id: &str) -> Option<TaskSnapshot> {

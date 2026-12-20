@@ -85,7 +85,11 @@ impl SessionActor {
             )
             .await;
 
-        let response = match setup.client.conversation_collect(request).await {
+        let response = match self
+            .inference_call("turn_summary", Some(prompt_id))
+            .collect(setup.client.conversation_collect(request))
+            .await
+        {
             Ok(r) => r,
             Err(e) => {
                 tracing::warn!(error = %e, "turn summary: model call failed");

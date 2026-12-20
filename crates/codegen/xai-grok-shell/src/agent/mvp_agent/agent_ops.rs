@@ -3490,6 +3490,14 @@ impl MvpAgent {
             serde_json::json!({ "options": config_options }),
         );
         meta.insert("x.ai/sessionDetail".to_string(), serde_json::json!(detail));
+        if let Some(handle) = self.resident_handle(session_id) {
+            meta.insert("atlasTokenControls".to_owned(), serde_json::json!({
+                "version": 1,
+                "maxTurns": handle.max_turns,
+                "turnSummary": handle.spawn_snapshot.turn_summary_enabled,
+                "titleRefresh": handle.spawn_snapshot.title_refresh_enabled,
+            }));
+        }
         if let Some(memory_mode) = self
             .resident_handle(session_id)
             .and_then(|handle| handle.spawn_snapshot.memory_mode)
@@ -4572,9 +4580,14 @@ impl MvpAgent {
         );
         let max_turns = {
             let cfg = self.cfg.borrow();
+            // A shared leader can receive a tighter limit for one new session.
+            // It must never relax a limit already imposed by the operator.
             cfg.cli_agent_overrides
                 .max_turns
                 .or(agent_definition.max_turns)
+                .into_iter()
+                .chain(startup_hints.requested_max_turns)
+                .min()
                 .map(|v| v as usize)
         };
         {

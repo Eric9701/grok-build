@@ -1512,6 +1512,7 @@ pub(crate) async fn run_shell_child(
             is_subagent: true,
             non_interactive: ctx.parent_non_interactive,
             parent_session_id: Some(ctx.parent_session_id.clone()),
+            inference_parent_prompt: request.parent_prompt_id.clone(),
             subagent_type: Some(request.subagent_type.clone()),
             preserve_inherited_system: verbatim_mirror_fork,
             parent_cwd: Some(ctx.parent_cwd.clone()),

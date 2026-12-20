@@ -249,6 +249,18 @@ pub struct TaskSnapshot {
     pub is_backgrounded: bool,
 }
 
+/// Some clients only expose a rolling output tail. Hash that snapshot
+/// instead of inferring progress from the duration or the rendered hint.
+pub fn task_output_cursor(total: usize, text: &str) -> usize {
+    if total > 0 || text.is_empty() {
+        return total;
+    }
+    use std::hash::{Hash, Hasher};
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hash);
+    hash.finish() as usize
+}
+
 impl TaskSnapshot {
     pub fn is_completed_background(&self) -> bool {
         self.completed && self.is_backgrounded
@@ -344,6 +356,16 @@ pub trait TerminalBackend: Send + Sync {
 
     /// Get current snapshot of a background task.
     async fn get_task(&self, task_id: &str) -> Option<TaskSnapshot>;
+
+    /// Subscribe only while the same running snapshot is current. Does not
+    /// consume completion notifications or register a blocking tool wait.
+    async fn watch_task_output(
+        &self,
+        _task_id: &str,
+        _cursor: usize,
+    ) -> Option<tokio::sync::watch::Receiver<()>> {
+        None
+    }
 
     /// Kill a background task. Equivalent to [`Self::kill_task_with_source`] with
     /// [`KillSource::ModelTool`].

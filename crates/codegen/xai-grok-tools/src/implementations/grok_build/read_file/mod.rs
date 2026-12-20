@@ -120,6 +120,7 @@ pub(crate) const DESCRIPTION_FULL: &str = r#"Read a file.
 
 Usage:
 - The ${{ params.read.target_file }} parameter can be a relative path in the workspace or an absolute path
+- For dependency source, search for the symbol first and use ${{ params.read.offset }} and ${{ params.read.limit }} to read just its definition and relevant callers.
 - By default, it reads up to {max_lines_read} lines starting from the beginning of the file${%- if whole_read.skill_markdown and whole_read.instruction_files %} (SKILL.md and AGENTS.md/CLAUDE.md files are always returned whole; ${{ params.read.offset }} and ${{ params.read.limit }} are ignored for them)${%- elif whole_read.skill_markdown %} (SKILL.md files are always returned whole; ${{ params.read.offset }} and ${{ params.read.limit }} are ignored for them)${%- elif whole_read.instruction_files %} (AGENTS.md/CLAUDE.md files are always returned whole; ${{ params.read.offset }} and ${{ params.read.limit }} are ignored for them)${%- endif %}
 - Line numbers (1-based) appear as anchors in the format LINE_NUMBER→LINE_CONTENT on the first returned line and on every 10th line of the file; the lines in between show content only. Count from the nearest anchor when referring to a specific line
 - This tool can read PDF files (.pdf), PowerPoint files (.pptx), Jupyter notebooks (.ipynb files), and image files (e.g. PNG, JPG, etc).
@@ -390,6 +391,28 @@ pub fn extract_file_content_lines(
         extracted_images,
     }
 }
+// Optional paging on recognizable external dependency trees only. Never
+// change explicit windows, whole instructions, images, or project sources.
+fn dependency_source(path: &std::path::Path, cwd: &std::path::Path) -> bool {
+    if path.starts_with(cwd)
+        || !matches!(
+            path.extension().and_then(|x| x.to_str()),
+            Some("go" | "rs" | "py" | "java" | "ts" | "js" | "kt" | "cpp" | "h")
+        )
+    {
+        return false;
+    }
+    let p = path.to_string_lossy().replace('\\', "/");
+    [
+        "/pkg/mod/",
+        "/.cargo/registry/src/",
+        "/node_modules/",
+        "/site-packages/",
+    ]
+    .iter()
+    .any(|marker| p.contains(marker))
+}
+
 /// Core read-file logic shared by `ReadFileTool` and `ReadFileConciseTool`. Always uses the padded
 /// `content` field. Concise post-processing (swapping in `content_concise`) is done by
 /// `ReadFileConciseTool` after this returns.
@@ -640,7 +663,26 @@ pub(crate) async fn run_read_file(
             (extracted, stored_read_offset(input.offset), input.limit)
         }
     };
-    if windowed && let Some(budget) = max_output_bytes(&resources).await {
+    let dependency_budget = if windowed
+        && input.offset.is_none()
+        && input.limit.is_none()
+        && extracted.extracted_images.is_empty()
+        && dependency_source(&path, &cwd)
+    {
+        std::env::var("GROK_DEPENDENCY_READ_BYTES")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|n| *n >= 4096)
+    } else {
+        None
+    };
+    if windowed
+        && let Some(budget) = max_output_bytes(&resources)
+            .await
+            .into_iter()
+            .chain(dependency_budget)
+            .min()
+    {
         observed.note_byte_budget(budget, extracted.content.len());
         extracted = apply_byte_budget(
             extracted,
@@ -902,6 +944,22 @@ mod tests {
         assert!(multibyte.chars().count() < cap_bytes);
         assert!(exceeds_read_cap(&multibyte));
     }
+    #[test]
+    fn dependency_source_skips_workspace_and_non_code() {
+        let cwd = std::path::Path::new("/project");
+        for (path, expected) in [
+            ("/cache/pkg/mod/x/file.go", true),
+            ("/project/node_modules/x/file.js", false),
+            ("/cache/pkg/mod/x/SKILL.md", false),
+            ("/other/main.go", false),
+        ] {
+            assert_eq!(
+                super::dependency_source(std::path::Path::new(path), cwd),
+                expected
+            );
+        }
+    }
+
     #[test]
     fn lines_within_byte_budget_keeps_whole_lines_that_fit() {
         let content = "1→aaaa\nbbbb\ncccc";

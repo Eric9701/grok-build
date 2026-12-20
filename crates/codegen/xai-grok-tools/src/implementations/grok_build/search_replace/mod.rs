@@ -11,6 +11,8 @@
 //! - `NotificationHandle` — emit `FileWritten` notifications (optional, noop fallback)
 //! - `ToolCallId` — notification correlation (optional, defaults empty)
 //! - `TemplateRenderer` — resolve client-facing tool/param names in error messages (optional)
+mod guard;
+pub use guard::{EditAttempt, EditGuard};
 pub(crate) mod helpers;
 mod versions;
 use crate::notification::types::FileWritten;
@@ -239,6 +241,7 @@ pub(crate) async fn run_search_replace(
             display_cwd.as_deref(),
             hints_enabled,
             is_legacy,
+            ctx.extensions.get::<EditAttempt>().as_deref(),
             include_user_edit_hint,
         )
         .await?
@@ -476,9 +479,8 @@ fn build_nearest_match_hint(file: &str, old_string: &str) -> String {
         // chars or >= 6 ASCII chars) or >= 2 distinct segment hits to avoid noisy
         // matches on short common tokens like "if"/"in".
         if (score >= 6 || hits >= 2)
-            && best.is_none_or(|(best_score, best_hits, _, _)| {
-                (score, hits) > (best_score, best_hits)
-            })
+            && best
+                .is_none_or(|(best_score, best_hits, _, _)| (score, hits) > (best_score, best_hits))
         {
             best = Some((score, hits, i, l));
         }
@@ -582,6 +584,7 @@ async fn handle_replacement(
     display_cwd: Option<&std::path::Path>,
     hints_enabled: bool,
     is_legacy: bool,
+    attempt: Option<&EditAttempt>,
     include_user_edit_hint: bool,
 ) -> Result<SearchReplaceOutput, xai_tool_runtime::ToolError> {
     let bytes = match fs.read_file(path).await {
@@ -623,6 +626,30 @@ async fn handle_replacement(
             return Ok(output);
         }
     };
+    let fallback_enabled = !is_legacy && {
+        let res = resources.lock().await;
+        res.get::<Params<SearchReplaceParams>>()
+            .map(|p| p.0.unicode_normalized_fallback)
+            .unwrap_or(true)
+    };
+    let mode = attempt.map_or("off", |a| a.mode.as_str());
+    let check = attempt
+        .filter(|_| !is_legacy && mode != "off")
+        .and_then(|a| {
+            a.key(path, &bytes, input, fallback_enabled)
+                .map(|key| (a, key))
+        });
+    if let Some((a, key)) = check
+        && a.misses(key, false) >= 2
+        && mode == "enforce"
+    {
+        tracing::info!(event = "edit_failure_guard", action = "skipped");
+        return Ok(SearchReplaceOutput::NoMatchesFound(crate::types::output::NoMatchesFoundError {
+            message: "Edit not executed. The same text failed to match twice on this file version. Read the target lines and use a different, unique exact string.".into(),
+            file_path: path.to_path_buf(),
+            file_snapshot_at_edit: None,
+        }));
+    }
     let old_text = String::from_utf8_lossy(&bytes).into_owned();
     let has_crlf = old_text.contains("\r\n");
     let match_text: std::borrow::Cow<'_, str> = if has_crlf {
@@ -636,12 +663,6 @@ async fn handle_replacement(
         .collect();
     let mut used_normalized_fallback = false;
     if positions.is_empty() {
-        let fallback_enabled = !is_legacy && {
-            let res = resources.lock().await;
-            res.get::<Params<SearchReplaceParams>>()
-                .map(|p| p.0.unicode_normalized_fallback)
-                .unwrap_or(true)
-        };
         if fallback_enabled {
             match find_normalized_match_positions(&match_text, &input.old_string) {
                 NormalizedMatchResult::Matches(normalized_matches) => {
@@ -710,7 +731,13 @@ async fn handle_replacement(
             )
             .unwrap_or_default()
         };
-        let user_edit_hint = if include_user_edit_hint {
+        let misses = check.map_or(0, |(a, key)| a.misses(key, true));
+        if misses > 0 {
+            tracing::info!(event = "edit_failure_guard", action = "observed", misses);
+        }
+        let user_edit_hint = if misses >= 2 && matches!(mode, "warn" | "enforce") {
+            " Repeated mismatch on the same file version. Check punctuation, whitespace and line endings. Use a smaller unique excerpt."
+        } else if include_user_edit_hint {
             " The user may have changed the file since you last read it."
         } else {
             ""
@@ -1381,6 +1408,44 @@ mod tests {
             other => panic!("Expected InvalidInput, got {:?}", other),
         }
     }
+    #[tokio::test]
+    async fn repeated_edit_skips_only_same_authorized_file_version() {
+        let tmp = TempDir::new().unwrap();
+        let file = tmp.path().join("test.txt");
+        std::fs::write(&file, "hello world\n").unwrap();
+        let mut resources = test_resources(tmp.path());
+        resources.insert(Params(SearchReplaceParams {
+            skip_read_before_edit: true,
+            ..Default::default()
+        }));
+        let shared = resources.into_shared();
+        let guard = EditGuard::default();
+        for step in 0..7 {
+            guard.step(1);
+            let mut ctx = test_ctx_with_call_id(shared.clone(), &format!("call-{step}"));
+            let mut attempt = guard.attempt(1, "search_replace");
+            attempt.mode = "enforce".into();
+            ctx.insert(attempt);
+            if step == 6 {
+                // Same length, different bytes.
+                std::fs::write(&file, "hello there\n").unwrap();
+            }
+            let input = make_input("test.txt", "there", "atlas");
+            let result = xai_tool_runtime::Tool::run(&SearchReplaceTool, ctx, input)
+                .await
+                .unwrap();
+            if step < 6 {
+                let SearchReplaceOutput::NoMatchesFound(err) = result else {
+                    panic!("expected no match")
+                };
+                assert_eq!(err.message.contains("Edit not executed"), step >= 2);
+                assert_eq!(err.message.contains("Repeated mismatch"), step == 1);
+                assert_eq!(std::fs::read_to_string(&file).unwrap(), "hello world\n");
+            }
+        }
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "hello atlas\n");
+    }
+
     #[tokio::test]
     async fn no_match_found() {
         let tmp = TempDir::new().unwrap();

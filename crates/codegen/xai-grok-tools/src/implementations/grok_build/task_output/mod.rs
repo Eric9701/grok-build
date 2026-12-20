@@ -233,6 +233,28 @@ impl TaskOutputTool {
         };
 
         if let Some(snapshot) = snapshot {
+            // A status read stays non-blocking. Only the caller deciding
+            // whether to start another model step may use this subscription.
+            if timeout_ms.is_none()
+                && !is_legacy
+                && !snapshot.completed
+                && snapshot.is_backgrounded
+                && matches!(snapshot.kind, crate::computer::types::TaskKind::Bash)
+                && snapshot.owner_session_id == my_owner
+                && let Some(probe) = ctx.extensions.get::<super::progress::Probe>()
+            {
+                let cursor = crate::computer::types::task_output_cursor(
+                    snapshot.output_total_bytes,
+                    &snapshot.output,
+                );
+                let changes = if std::env::var("GROK_TASK_POLL_BACKOFF").as_deref() == Ok("enforce")
+                {
+                    terminal.watch_task_output(task_id, cursor).await
+                } else {
+                    None
+                };
+                probe.poll(task_id, cursor, changes);
+            }
             let read_file_name;
             {
                 let res = resources.lock().await;

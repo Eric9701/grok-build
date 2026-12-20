@@ -191,6 +191,7 @@ pub async fn generate_session_summary(
     user_message: String,
     client: OaiCompatClient,
     model: &str,
+    call: xai_grok_sampler::inference::Call,
 ) -> String {
     let clean_message = title_source_text(&user_message);
     let request = ConversationRequest::from_items(vec![
@@ -231,7 +232,7 @@ Just generate the session_title and nothing else"#,
     .with_temperature(1.0)
     .with_tool_choice(ConversationToolChoice::Function("session_title".to_owned()));
 
-    match client.conversation_collect(request).await {
+    match call.collect(client.conversation_collect(request)).await {
         Ok(response) => {
             if let Some(a) = response.assistant()
                 && let Some(tool_call) = a.tool_calls.first()
@@ -257,12 +258,12 @@ Just generate the session_title and nothing else"#,
 
 /// Instruction turn appended to a conversation snapshot to refresh the auto title.
 /// Like the recap / turn-summary side-calls, all directions live in one reminder-wrapped turn.
-/// The model sees the whole conversation, so the title reflects the real topic rather than a possibly-useless first prompt.
+/// Only bounded text excerpts are supplied to the model.
 pub(crate) fn title_refresh_instruction(tag: &str) -> String {
     format!(
         "<{tag}>Generate a session title for the conversation above. It should be a short and \
          distinctive 5-10 word descriptive title capturing what this session is actually about \
-         (the main task or topic), based on the WHOLE conversation — not just the first message. \
+         (the main task or topic), based on the provided excerpts. \
          Super info dense, no filler. User-role messages wrapped in reminder tags like this one \
          are injected context, not the user.\n\n\
          Output ONLY the title: plain text, no quotes, no labels, no markdown. Do NOT call any \
@@ -353,7 +354,7 @@ mod tests {
     }
 
     #[test]
-    fn title_refresh_instruction_wraps_tag_and_asks_for_whole_conversation() {
+    fn title_refresh_instruction_wraps_tag_and_asks_for_excerpts() {
         let text = title_refresh_instruction("system-reminder");
         assert!(text.starts_with("<system-reminder>"));
         assert!(text.ends_with("</system-reminder>"));

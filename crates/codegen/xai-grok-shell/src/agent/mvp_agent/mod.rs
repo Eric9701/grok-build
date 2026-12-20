@@ -972,9 +972,20 @@ fn startup_hints_from_meta(
     session_meta: Option<&acp::Meta>,
     init_meta: Option<&acp::Meta>,
 ) -> crate::session::StartupHints {
-    let hints = explicit_startup_hints(session_meta)
+    let mut hints = explicit_startup_hints(session_meta)
         .or_else(|| explicit_startup_hints(init_meta))
         .unwrap_or_default();
+    if let Some(controls) = session_meta
+        .and_then(|meta| meta.get("atlasTokenControls"))
+        .filter(|v| v["version"].as_u64() == Some(1))
+    {
+        hints.suppress_turn_summary = controls["suppressTurnSummary"].as_bool() == Some(true);
+        hints.suppress_title_refresh = controls["suppressTitleRefresh"].as_bool() == Some(true);
+        hints.requested_max_turns = controls["maxTurns"]
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|&n| n > 0);
+    }
     *hints.startup_traceparent.borrow_mut() = session_meta
         .and_then(|m| m.get("traceparent"))
         .and_then(|v| v.as_str())

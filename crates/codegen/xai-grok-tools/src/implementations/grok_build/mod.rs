@@ -34,6 +34,8 @@ pub mod send_subagent_message;
 pub(crate) mod storage;
 pub mod task;
 pub mod task_output;
+pub mod progress;
+pub mod diagnostic;
 pub mod todo;
 pub mod update_goal;
 pub mod video_gen;

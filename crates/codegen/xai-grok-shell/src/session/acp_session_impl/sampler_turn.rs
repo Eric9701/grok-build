@@ -917,7 +917,14 @@ impl SessionActor {
                         x_grok_agent_id: Some(xai_grok_telemetry::id::agent_id()),
                         ..ConversationRequest::default()
                     };
-                    let fut = sampling_client.conversation_collect(request);
+                    let prompt = session
+                        .current_prompt_id
+                        .lock()
+                        .ok()
+                        .and_then(|p| p.clone());
+                    let fut = session
+                        .inference_call("permission_classifier", prompt.as_deref())
+                        .collect(sampling_client.conversation_collect(request));
                     let response = tokio::time::timeout(classify_timeout, fut)
                         .await
                         .map_err(|_| xai_grok_workspace::permission::ClassifierFailure::Timeout)?

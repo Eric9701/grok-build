@@ -1022,11 +1022,13 @@ impl SamplingClient {
         span_timing: &mut StreamSpanTiming,
     ) -> Result<reqwest::Response> {
         span_timing.record_request_build();
+        crate::inference::sending(&built_request, &self.defaults.model);
         let response = self.http.execute(built_request).await.map_err(|e| {
             tracing::debug!("HTTP request failed: {}", e);
             span_timing.record_transport_failure(&e.to_string());
             e
         })?;
+        crate::inference::headers(response.status().as_u16());
         span_timing.record_response_headers();
         Ok(response)
     }
@@ -1183,6 +1185,7 @@ impl SamplingClient {
                 let item = match event_res {
                     Ok(event) => {
                         let data = &event.data;
+                        crate::inference::frame("chat_completions", data);
                         if data == "[DONE]" {
                             return std::future::ready(None);
                         }
@@ -1571,6 +1574,7 @@ impl SamplingClient {
                 let item = match event_res {
                     Ok(event) => {
                         let data = &event.data;
+                        crate::inference::frame("responses", data);
                         if data == "[DONE]" {
                             return std::future::ready(None);
                         }
@@ -1896,6 +1900,7 @@ impl SamplingClient {
                 let item = match event_res {
                     Ok(event) => {
                         let data = &event.data;
+                        crate::inference::frame("messages", data);
                         if data == "[DONE]" {
                             return std::future::ready(None);
                         }

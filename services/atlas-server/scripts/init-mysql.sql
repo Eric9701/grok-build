@@ -24,7 +24,7 @@ CREATE TABLE IF NOT EXISTS users (
     principal_type  VARCHAR(32)   NOT NULL DEFAULT 'User',
     principal_id    VARCHAR(64)   NOT NULL COMMENT 'Usually same as user_id',
     machine_code      VARCHAR(32)   NULL     COMMENT 'Per-user code for device approval, e.g. ABCD-EFGH',
-    feature_group_id  VARCHAR(64)   NULL     COMMENT 'feature_groups.group_id; NULL means mask 0',
+    feature_group_id  VARCHAR(64)   NULL     COMMENT 'feature_groups.group_id; NULL falls back to enabled default group (mask 0 if unset/disabled)',
     created_at        TIMESTAMP     NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at      TIMESTAMP     NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
 

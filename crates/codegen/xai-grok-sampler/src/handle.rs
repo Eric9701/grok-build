@@ -65,6 +65,7 @@ impl SamplerHandle {
     /// Fire-and-forget: results arrive via the shared event channel.
     pub fn submit(&self, request_id: RequestId, request: ConversationRequest) {
         let _ = self.cmd_tx.send(SamplerCommand::Submit {
+            trace: crate::inference::Call::current(),
             request_id,
             request: Box::new(request),
             config: None,
@@ -80,6 +81,7 @@ impl SamplerHandle {
         config: SamplerConfig,
     ) {
         let _ = self.cmd_tx.send(SamplerCommand::Submit {
+            trace: crate::inference::Call::current(),
             request_id,
             request: Box::new(request),
             config: Some(Box::new(config)),
@@ -161,6 +163,7 @@ impl SamplerHandle {
         let _guard = self
             .cmd_tx
             .send(SamplerCommand::Submit {
+                trace: crate::inference::Call::current(),
                 request_id,
                 request: Box::new(request),
                 config: None,

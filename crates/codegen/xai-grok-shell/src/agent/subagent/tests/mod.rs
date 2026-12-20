@@ -261,6 +261,8 @@ fn wedged_child_handle() -> (
         max_turns: None,
         resolved_tool_overrides: std::sync::Arc::new(arc_swap::ArcSwapOption::empty()),
         spawn_snapshot: crate::session::SpawnSnapshot {
+            turn_summary_enabled: false,
+            title_refresh_enabled: false,
             applied_tool_overrides: None,
             memory_mode: None,
         },

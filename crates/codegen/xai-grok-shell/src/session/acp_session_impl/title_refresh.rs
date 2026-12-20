@@ -1,7 +1,7 @@
 //! Early-session auto-title refresh on `SessionActor`.
 //!
 //! The first title comes from the fast first-prompt path ([`crate::session::summary::SummaryGenerator`]).
-//! This side-call refreshes it from the whole conversation at [`crate::session::helpers::session_summary::TITLE_REFRESH_TURNS`] and then freezes.
+//! This side-call refreshes it from bounded conversation excerpts at [`crate::session::helpers::session_summary::TITLE_REFRESH_TURNS`] and then freezes.
 //! A weak first prompt therefore doesn't leave the session mistitled.
 //! The refresh is best-effort and generation-guarded; a manual `/rename` always wins (enforced by the `RegenerateTitle` persistence path).
 
@@ -10,14 +10,75 @@ use super::*;
 use super::side_call::AuxCall;
 use crate::session::helpers::{session_recap, session_summary};
 
+// Keep only human text and the latest completed answer. Never replay the
+// system prefix, tool transcripts, attachments or reasoning for a short label.
+fn title_excerpts(items: &[ConversationItem]) -> Vec<ConversationItem> {
+    use xai_grok_sampling_types::ContentPart;
+    fn excerpt(text: &str) -> String {
+        let mut end = text.len().min(1024);
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text[..end].to_owned()
+    }
+    let mut users = items.iter().filter_map(|item| {
+        let ConversationItem::User(user) = item else {
+            return None;
+        };
+        if !user.synthetic_reason.is_human() {
+            return None;
+        }
+        user.content.iter().find_map(|part| {
+            let ContentPart::Text { text } = part else {
+                return None;
+            };
+            // The initial environment and rules can have a human role too.
+            // Only the explicit query is a prompt in framed conversations.
+            let text = text.trim();
+            let query = if let Some((_, body)) = text.split_once("<user_query>") {
+                body.rsplit_once("</user_query>")?.0.trim()
+            } else if text.starts_with('<') {
+                return None;
+            } else {
+                text
+            };
+            let text = session_summary::title_source_text(query);
+            (!text.trim().is_empty()).then(|| excerpt(&text))
+        })
+    });
+    let Some(first) = users.next() else {
+        return vec![];
+    };
+    let mut out = vec![ConversationItem::user(first)];
+    if let Some(last) = users.next_back() {
+        out.push(ConversationItem::user(last));
+    }
+    if let Some(answer) = items.iter().rev().find_map(|item| match item {
+        ConversationItem::Assistant(a)
+            if a.tool_calls.is_empty() && !a.content.trim().is_empty() =>
+        {
+            Some(excerpt(&a.content))
+        }
+        _ => None,
+    }) {
+        out.push(ConversationItem::assistant(answer));
+    }
+    out
+}
+
 /// Upper bound on the title-refresh model call so a hung backend cannot hold the one-at-a-time refresh slot indefinitely.
 const TITLE_REFRESH_MODEL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
 
 impl SessionActor {
     /// Spawn a title refresh after a successful turn, unless the title is frozen or one is already running.
-    /// No-op for subagents and when post-turn side-calls are disabled (title refresh shares the `turn_summary_enabled` gate).
+    /// No-op for subagents and when the independent title refresh gate is disabled.
     /// At most one refresh runs at a time and it is left to finish; the checkpoint decision and freeze happen in [`Self::refresh_title`].
+    #[cfg(test)]
     pub(crate) fn maybe_refresh_title(self: &Arc<Self>) {
+        self.refresh_title_for_prompt(None);
+    }
+
+    pub(crate) fn refresh_title_for_prompt(self: &Arc<Self>, prompt: Option<&str>) {
         if !self.title_refresh_enabled || self.startup_hints.is_subagent {
             return;
         }
@@ -37,8 +98,9 @@ impl SessionActor {
         }
         let generation = self.title_refresh_generation.get();
         let actor = self.clone();
+        let call = self.inference_call("title_refresh", prompt);
         let task = tokio::task::spawn_local(async move {
-            actor.refresh_title(generation).await;
+            actor.refresh_title(generation, call).await;
             if actor.title_refresh_generation.get() == generation {
                 *actor.title_refresh_task.borrow_mut() = None;
             }
@@ -76,7 +138,7 @@ impl SessionActor {
     /// `generation` is the spawn-time token.
     /// A persistently failing model therefore cannot keep spawning side-calls forever.
     /// Only a stale attempt, one whose generation was bumped by an abort (prompt, rewind, shutdown), bails without consuming.
-    async fn refresh_title(&self, generation: u64) {
+    async fn refresh_title(&self, generation: u64, call: xai_grok_sampler::inference::Call) {
         let conversation = self.chat_state_handle.get_conversation().await;
         let turns = session_recap::main_turn_count(&conversation);
 
@@ -86,7 +148,7 @@ impl SessionActor {
             return;
         }
 
-        let title = self.generate_refreshed_title(conversation).await;
+        let title = self.generate_refreshed_title(call, conversation).await;
 
         // No await past here, so an abort can only land before the commit.
         if self.title_refresh_generation.get() != generation {
@@ -112,6 +174,7 @@ impl SessionActor {
     /// One tool-free model call producing a cleaned whole-conversation title, or `None` on any setup/model failure or empty output.
     async fn generate_refreshed_title(
         &self,
+        call: xai_grok_sampler::inference::Call,
         conversation: Vec<ConversationItem>,
     ) -> Option<String> {
         let setup = match self.prepare_side_call().await {
@@ -121,6 +184,10 @@ impl SessionActor {
                 return None;
             }
         };
+        let conversation = title_excerpts(&conversation);
+        if conversation.is_empty() {
+            return None;
+        }
         let instruction = session_summary::title_refresh_instruction(self.reminder_wrapper_tag());
         let items = session_recap::budget_instruction_items(
             conversation,
@@ -128,9 +195,7 @@ impl SessionActor {
             setup.strip_reasoning,
             setup.context_window,
         );
-        // Deliberately tool-free: unlike the turn summary, the request carries no tools
-        // The model then can't spend the call on a tool invocation that would leave empty text and burn the checkpoint
-        // (The conversation prefix still shares the parent prompt-cache key.)
+        // Tool-free. The title request must return plain text.
         let request = self.parent_cached_request(AuxCall {
             items,
             tools: Vec::new(),
@@ -144,7 +209,7 @@ impl SessionActor {
 
         let response = match tokio::time::timeout(
             TITLE_REFRESH_MODEL_TIMEOUT,
-            setup.client.conversation_collect(request),
+            call.collect(setup.client.conversation_collect(request)),
         )
         .await
         {
