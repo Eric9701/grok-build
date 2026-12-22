@@ -694,7 +694,7 @@ impl ToolOutput {
             ToolOutput::Todo(
                 TodoWriteOutput::DuplicateId(_) | TodoWriteOutput::InvalidArgument(_),
             ) => true,
-            ToolOutput::GrepSearch(g) => g.exit_code > 1,
+            ToolOutput::GrepSearch(g) => !matches!(g.exit_code, 0 | 1),
             _ => false,
         }
     }
@@ -767,7 +767,12 @@ impl ToolOutput {
             },
             ToolOutput::Bash(bash_output) => bash_output.output_for_prompt.clone(),
             ToolOutput::GrepSearch(grep_search_output) => {
-                String::from_utf8_lossy(&grep_search_output.stdout).into_owned()
+                let bytes = if grep_search_output.stdout.is_empty() && self.is_error() {
+                    &grep_search_output.stderr
+                } else {
+                    &grep_search_output.stdout
+                };
+                String::from_utf8_lossy(bytes).into_owned()
             }
             ToolOutput::Todo(todo_output) => match todo_output {
                 TodoWriteOutput::TodosUpdated(success) => success.summary_for_prompt.to_owned(),

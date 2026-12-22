@@ -67,6 +67,7 @@ pub(crate) const ALL_TOOL_KINDS: &[ToolKind] = &[
     ToolKind::Write,
     ToolKind::Move,
     ToolKind::Search,
+    ToolKind::Glob,
     ToolKind::Lsp,
     ToolKind::Execute,
     ToolKind::Plan,
@@ -124,7 +125,7 @@ pub(crate) fn kind_allowed(mode: CapabilityMode, kind: ToolKind) -> bool {
         }
 
         // Search class.
-        Search | WebSearch | WebFetch => {
+        Search | Glob | WebSearch | WebFetch => {
             matches!(mode, M::ReadOnly | M::ReadWrite | M::Execute)
         }
 

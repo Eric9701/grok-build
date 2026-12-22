@@ -165,6 +165,8 @@ pub enum UserQuestionError {
 #[derive(Educe)]
 #[educe(Debug)]
 pub struct UserQuestionRequest {
+    /// Absolute deadline for the desktop gate, absent when timeout is disabled.
+    pub expires_at_ms: Option<u64>,
     pub tool_call_id: String,
     pub questions: Vec<Question>,
     #[educe(Debug(ignore))]

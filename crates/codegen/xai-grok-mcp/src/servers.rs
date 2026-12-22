@@ -10,9 +10,16 @@ use xai_grok_telemetry::region::Parent;
 use agent_client_protocol as acp;
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
-    process::{ChildStderr, Command},
+    process::Command,
     sync::{Mutex, Notify},
 };
+
+#[cfg(windows)]
+use tokio::net::windows::named_pipe::{
+    NamedPipeServer as ChildStderr, NamedPipeServer as ChildStdout,
+};
+#[cfg(not(windows))]
+use tokio::process::{ChildStderr, ChildStdout};
 
 use rmcp::{
     ClientHandler, ClientLifecycleMode, ClientServiceExt,
@@ -1611,6 +1618,7 @@ impl xai_tool_runtime::Tool for McpErasedTool {
         let tool = &self.tool.name;
         let tool_timeout = client.tool_timeout_for(tool);
         let qualified_name = format!("{}{}{}", server, MCP_TOOL_NAME_DELIMITER, tool);
+        let call_sequence = client.record_call();
         event_writer.emit(xai_grok_session_events::Event::McpToolCallStarted {
             server_name: server.clone(),
             tool_name: tool.clone(),
@@ -1706,6 +1714,7 @@ impl xai_tool_runtime::Tool for McpErasedTool {
             Err(e) => (false, Some(e.to_string())),
         };
         let duration_ms = mcp_call_start.elapsed().as_millis() as u64;
+        client.finish_call(call_sequence, !success);
         event_writer.emit(xai_grok_session_events::Event::McpToolCallCompleted {
             server_name: server.clone(),
             tool_name: tool.clone(),
@@ -1920,6 +1929,11 @@ impl McpErasedTool {
             .ensure_initialized()
             .await
             .map_err(|e| xai_tool_runtime::ToolError::custom("process_manager", e.to_string()))?;
+        if matches!(client.reconnect, Some(PendingTransport::DeferredStdio(_))) {
+            client
+                .arm_liveness_watcher(crate::liveness::DEFAULT_POLL_INTERVAL)
+                .await;
+        }
         match call_tool_cancel_aware(&mcp_service, params.clone(), timeout_duration).await {
             Ok(response) => Ok(response),
             Err(ServiceError::Timeout { .. }) => {
@@ -2603,7 +2617,7 @@ pub struct SafeTokioChildProcess {
     child: Option<tokio::process::Child>,
     /// Strong `Arc` owner; the scope holds only a `Weak`, dropped on reap.
     process_group: Option<Arc<ProcessGroup>>,
-    transport: ResilientRwTransport<tokio::process::ChildStdout, tokio::process::ChildStdin>,
+    transport: ResilientRwTransport<ChildStdout, tokio::process::ChildStdin>,
 }
 
 /// Holds a newly launched stdio child and its process group until ownership moves to [`SafeTokioChildProcess`].
@@ -2652,6 +2666,26 @@ impl Drop for SpawnGuard {
     }
 }
 
+// Tokio implements anonymous ChildStdout/ChildStderr on Windows with
+// blocking reads. Two idle readers per MCP can exhaust the session's entire
+// file I/O pool. Only the parent end uses overlapped I/O. A child still
+// inherits a synchronous, byte-oriented stdout/stderr as ordinary stdio.
+#[cfg(windows)]
+async fn output_pipe() -> std::io::Result<(ChildStdout, std::process::Stdio)> {
+    use tokio::net::windows::named_pipe::ServerOptions;
+
+    let name = format!(r"\\.\pipe\atlas-mcp-{}", uuid::Uuid::new_v4());
+    let reader = ServerOptions::new()
+        .first_pipe_instance(true)
+        .max_instances(1)
+        .reject_remote_clients(true)
+        .access_outbound(false)
+        .create(&name)?;
+    let writer = std::fs::OpenOptions::new().write(true).open(name)?;
+    reader.connect().await?;
+    Ok((reader, writer.into()))
+}
+
 impl SafeTokioChildProcess {
     /// `server_name` and `event_writer` are passed to the transport.
     /// A skipped unreadable output line then reports an `McpTransportDecodeError` event for that server.
@@ -2662,9 +2696,17 @@ impl SafeTokioChildProcess {
         server_name: String,
         event_writer: xai_grok_session_events::EventWriter,
     ) -> std::io::Result<(Self, Option<ChildStderr>)> {
-        cmd.stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
+        cmd.stdin(std::process::Stdio::piped());
+        #[cfg(not(windows))]
+        cmd.stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
+        #[cfg(windows)]
+        let (stdout, stderr) = {
+            let (stdout, out) = output_pipe().await?;
+            let (stderr, err) = output_pipe().await?;
+            cmd.stdout(out).stderr(err);
+            (stdout, Some(stderr))
+        };
 
         // Launch the child on a background thread so the session thread is never blocked
         // Take ownership of its group in that same step so the returned guard owns the child from the moment it exists
@@ -2697,10 +2739,12 @@ impl SafeTokioChildProcess {
             .stdin
             .take()
             .ok_or_else(|| std::io::Error::other("stdin was already taken"))?;
+        #[cfg(not(windows))]
         let stdout = child
             .stdout
             .take()
             .ok_or_else(|| std::io::Error::other("stdout was already taken"))?;
+        #[cfg(not(windows))]
         let stderr = child.stderr.take();
         // Tie this child to the spawning session: once that session closes, the child is cleaned up even if another session still holds the client
         let scope_closed = match (scope, guard.process_group()) {
@@ -2855,6 +2899,7 @@ enum ProbeVerdict {
 }
 
 enum PendingTransport {
+    DeferredStdio(Arc<StdioLaunch>),
     Stdio(Box<SafeTokioChildProcess>),
     Http(HttpConfig),
     HttpAuth {
@@ -3053,6 +3098,9 @@ fn restorable_transport(pending: &PendingTransport) -> Option<PendingTransport> 
             server_id: server_id.clone(),
             invoker: invoker.clone(),
         }),
+        PendingTransport::DeferredStdio(plan) => {
+            Some(PendingTransport::DeferredStdio(plan.clone()))
+        }
         PendingTransport::Stdio(_) => None,
     }
 }
@@ -3065,7 +3113,11 @@ fn next_client_id() -> u64 {
     NEXT_CLIENT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+mod runtime;
+pub use runtime::McpRuntimeRow;
+
 pub struct McpClient {
+    runtime: parking_lot::Mutex<runtime::RuntimeStats>,
     /// Unique identity of this client *instance*. See [`Self::client_id`].
     client_id: u64,
     server_name: McpServerName,
@@ -3195,6 +3247,13 @@ impl McpClient {
             Self::load_timeouts(overrides, meta_config);
         let expose_image_base64 = Self::load_expose_image_base64(overrides, meta_config);
         Self {
+            runtime: parking_lot::Mutex::new(runtime::RuntimeStats {
+                pid: match &transport {
+                    PendingTransport::Stdio(p) => p.id(),
+                    _ => None,
+                },
+                ..Default::default()
+            }),
             client_id: next_client_id(),
             server_name,
             state: Mutex::new(ClientState::Pending(transport)),
@@ -3645,7 +3704,7 @@ impl McpClient {
         };
 
         let transport_type = match &pending {
-            PendingTransport::Stdio(_) => "stdio",
+            PendingTransport::Stdio(_) | PendingTransport::DeferredStdio(_) => "stdio",
             PendingTransport::Http(_) => "http",
             PendingTransport::HttpAuth { .. } => "http_auth",
             PendingTransport::Acp { .. } => "acp",
@@ -3656,6 +3715,7 @@ impl McpClient {
             transport_type,
             elapsed_ms = tracing::field::Empty,
         ));
+        self.runtime.lock().init_issue = None;
         let handshake_start = std::time::Instant::now();
         let mut result = self.try_handshake(pending).await;
 
@@ -3701,6 +3761,18 @@ impl McpClient {
 
         let outcome = {
             let mut guard = self.state.lock().await;
+            {
+                let mut stats = self.runtime.lock();
+                stats.startup_ms =
+                    Some(stats.spawn_ms + handshake_start.elapsed().as_millis() as u64);
+                stats.init_issue = result.as_ref().err().map(|e| match e {
+                    McpError::SpawnFailed { .. } => "spawnFailed",
+                    McpError::HandshakeFailed { .. } => "handshakeFailed",
+                    McpError::Timeout { .. } => "timeout",
+                    McpError::AuthRequired { .. } => "auth",
+                    _ => "failed",
+                });
+            }
             match result {
                 Ok(service) => {
                     let service = Arc::new(service);
@@ -3768,6 +3840,47 @@ impl McpClient {
             // `initialize` on the SAME byte stream, and rmcp rejects that late response as uncorrelated; and unlike the other transports the child process cannot be rebuilt here for a clean fallback.
             // Modern-only stdio servers stay unsupported until rmcp tolerates late responses to abandoned requests.
             PendingTransport::Stdio(process) => self.serve_legacy(*process).await,
+            PendingTransport::DeferredStdio(plan) => {
+                use xai_grok_session_events::Event;
+                let started = std::time::Instant::now();
+                let target = plan.spec.command.to_string_lossy().into_owned();
+                plan.events.emit(Event::McpServerStarting {
+                    server_name: self.server_name.clone(),
+                    transport: "stdio".to_owned(),
+                    target: target.clone(),
+                    timeout_sec: self.startup_timeout_sec,
+                });
+                // Bound queueing for a process launch as well as initialize. A
+                // dropped spawn future leaves cleanup to the SpawnGuard.
+                let budget = std::time::Duration::from_secs(self.startup_timeout_sec);
+                let result = tokio::time::timeout(budget, async {
+                    let process = plan.spawn(self.startup_timeout_sec).await?;
+                    self.runtime.lock().pid = process.id();
+                    self.serve_legacy(process).await
+                })
+                .await
+                .unwrap_or_else(|_| Err(McpError::timeout(&self.server_name, budget)));
+                let duration_ms = started.elapsed().as_millis() as u64;
+                plan.events.emit(match &result {
+                    Ok(_) => Event::McpServerConnected {
+                        server_name: self.server_name.clone(),
+                        transport: "stdio".to_owned(),
+                        tool_count: plan.tools.len() as u32,
+                        duration_ms,
+                        tools: plan.tools.iter().map(|t| t.name.to_string()).collect(),
+                    },
+                    Err(error) => Event::McpServerFailed {
+                        server_name: self.server_name.clone(),
+                        transport: Some("stdio".to_owned()),
+                        target: Some(target),
+                        error_type: error.error_category(),
+                        error_message: error.to_string(),
+                        duration_ms: Some(duration_ms),
+                        timeout_sec: Some(self.startup_timeout_sec),
+                    },
+                });
+                result
+            }
             PendingTransport::Http(config) => {
                 // One reqwest client for both phases: the probe and the legacy transports stay separate rmcp sessions, but share the connection pool, so a responsive legacy server doesn't pay a second TCP+TLS setup.
                 let http_client =
@@ -4210,6 +4323,17 @@ impl McpClient {
             _ => LivenessCheck::Transient,
         }
     }
+    /// Definitions are usable before there is a live transport. The first
+    /// actual operation joins the normal single-flight initialization gate.
+    pub async fn is_deferred(&self) -> bool {
+        matches!(self.reconnect, Some(PendingTransport::DeferredStdio(_)))
+            && self.state_kind().await != ClientStateKind::Ready
+    }
+
+    pub async fn tools_available(&self) -> bool {
+        matches!(self.reconnect, Some(PendingTransport::DeferredStdio(_))) || self.is_ready().await
+    }
+
     pub async fn is_ready(&self) -> bool {
         self.state_kind().await == ClientStateKind::Ready
     }
@@ -4227,6 +4351,49 @@ impl McpClient {
         }
     }
 
+    async fn discover_tools(&self) -> Result<Vec<rmcp::model::Tool>, McpError> {
+        if let Some(PendingTransport::DeferredStdio(plan)) = &self.reconnect
+            && self.is_deferred().await
+        {
+            return Ok(plan.tools.clone());
+        }
+        let mcp_service = self.ensure_initialized().await?;
+
+        let list_tools_start = std::time::Instant::now();
+        let list_tools_span = xai_grok_telemetry::region::Region::from_span(tracing::info_span!(
+            "mcp.list_tools",
+            tools_count = tracing::field::Empty,
+            elapsed_ms = tracing::field::Empty,
+        ));
+
+        let mut all_tools = Vec::new();
+        let mut cursor: Option<String> = None;
+
+        loop {
+            let list_tools_result = mcp_service
+                .list_tools(Some(
+                    PaginatedRequestParams::default().with_cursor(cursor.clone()),
+                ))
+                .await?;
+
+            all_tools.extend(list_tools_result.tools);
+
+            match list_tools_result.next_cursor {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+        list_tools_span
+            .span()
+            .record("tools_count", all_tools.len() as i64);
+        list_tools_span
+            .span()
+            .record("elapsed_ms", list_tools_start.elapsed().as_millis() as i64);
+        list_tools_span.close();
+
+        Ok(all_tools)
+    }
+
     /// Write this server's tool descriptors as JSON files under `<server_dir>/tools/`.
     /// Resource descriptors would advertise MCP-resource tools the model can't use.
     /// Best-effort: errors writing individual descriptors are logged but don't abort the run.
@@ -4234,42 +4401,25 @@ impl McpClient {
         &self,
         server_dir: &std::path::Path,
     ) -> Result<usize, McpError> {
-        let mcp_service = self.ensure_initialized().await?;
-
-        // Collect descriptors via the async MCP API, then defer all filesystem work to a single `spawn_blocking`
-        // The executor is then never blocked on `std::fs` (this runs on every MCP tool-set change, not just startup)
         let mut files: Vec<(String, Vec<u8>)> = Vec::new();
-        let mut cursor: Option<String> = None;
-        loop {
-            let result = mcp_service
-                .list_tools(Some(
-                    PaginatedRequestParams::default().with_cursor(cursor.clone()),
-                ))
-                .await?;
-            for tool in result.tools {
-                let descriptor = serde_json::json!({
-                    "name": tool.name.as_ref(),
-                    "description": tool.description.as_deref(),
-                    "inputSchema": tool.input_schema.as_ref(),
-                });
-                match serde_json::to_vec_pretty(&descriptor) {
-                    Ok(bytes) => files.push((
-                        format!("{}.json", sanitize_descriptor_segment(tool.name.as_ref())),
-                        bytes,
-                    )),
-                    Err(e) => tracing::warn!(
-                        tool = %tool.name.as_ref(),
-                        error = %e,
-                        "failed to serialize MCP tool descriptor",
-                    ),
-                }
-            }
-            match result.next_cursor {
-                Some(next) => cursor = Some(next),
-                None => break,
+        for tool in self.discover_tools().await? {
+            let descriptor = serde_json::json!({
+                "name": tool.name.as_ref(),
+                "description": tool.description.as_deref(),
+                "inputSchema": tool.input_schema.as_ref(),
+            });
+            match serde_json::to_vec_pretty(&descriptor) {
+                Ok(bytes) => files.push((
+                    format!("{}.json", sanitize_descriptor_segment(tool.name.as_ref())),
+                    bytes,
+                )),
+                Err(e) => tracing::warn!(
+                    tool = %tool.name.as_ref(),
+                    error = %e,
+                    "failed to serialize MCP tool descriptor",
+                ),
             }
         }
-
         // Write each descriptor atomically (temp file + rename) so a concurrent reader never sees a half-written JSON
         // Overlapping writers converge without a lock
         let tools_dir = server_dir.join("tools");
@@ -4358,40 +4508,7 @@ impl McpClient {
         // No timers across the initialize / list awaits: `InstrumentationTimer`
         // holds a Chrome-mode span guard that must not cross an await
         // (`!Send`, and tracing's span stack is per-thread).
-        let mcp_service = self.ensure_initialized().await?;
-
-        let list_tools_start = std::time::Instant::now();
-        let list_tools_span = xai_grok_telemetry::region::Region::from_span(tracing::info_span!(
-            "mcp.list_tools",
-            tools_count = tracing::field::Empty,
-            elapsed_ms = tracing::field::Empty,
-        ));
-
-        let mut all_tools = Vec::new();
-        let mut cursor: Option<String> = None;
-
-        loop {
-            let list_tools_result = mcp_service
-                .list_tools(Some(
-                    PaginatedRequestParams::default().with_cursor(cursor.clone()),
-                ))
-                .await?;
-
-            all_tools.extend(list_tools_result.tools);
-
-            match list_tools_result.next_cursor {
-                Some(next) => cursor = Some(next),
-                None => break,
-            }
-        }
-        list_tools_span
-            .span()
-            .record("tools_count", all_tools.len() as i64);
-        list_tools_span
-            .span()
-            .record("elapsed_ms", list_tools_start.elapsed().as_millis() as i64);
-        list_tools_span.close();
-
+        let all_tools = self.discover_tools().await?;
         let event_writer = mcp_state.lock().await.event_writer().clone();
         let listed_count = all_tools.len();
         let registrations: Vec<_> = all_tools
@@ -4479,6 +4596,7 @@ impl McpClient {
             }
         }
 
+        self.runtime.lock().tool_count = registrations.len();
         Ok(registrations)
     }
 
@@ -4488,15 +4606,27 @@ impl McpClient {
         tool_name: &str,
         arguments: serde_json::Value,
     ) -> Result<rmcp::model::CallToolResult, McpError> {
-        let mcp_service = self.ensure_initialized().await?;
-        let result = mcp_service
-            .call_tool({
-                let mut params = CallToolRequestParams::new(tool_name.to_string());
-                params.arguments = arguments.as_object().cloned();
-                params
-            })
-            .await?;
-        Ok(result)
+        let call_sequence = self.record_call();
+        let result: Result<_, McpError> = async {
+            let mcp_service = self.ensure_initialized().await?;
+            let result = mcp_service
+                .call_tool({
+                    let mut params = CallToolRequestParams::new(tool_name.to_string());
+                    params.arguments = arguments.as_object().cloned();
+                    params
+                })
+                .await?;
+            Ok(result)
+        }
+        .await;
+        self.finish_call(
+            call_sequence,
+            match &result {
+                Ok(reply) => reply.is_error == Some(true),
+                Err(_) => true,
+            },
+        );
+        result
     }
 }
 
@@ -4524,7 +4654,7 @@ fn sanitize_mcp_log_filename(name: &str) -> String {
 
 /// Copy an MCP server's stderr to `~/.grok/logs/mcp/<server>.stderr.log`
 /// in a background task. Truncated per spawn.
-fn drain_mcp_stderr_to_log(server_name: &str, mut stderr: tokio::process::ChildStderr) {
+fn drain_mcp_stderr_to_log(server_name: &str, mut stderr: ChildStderr) {
     let log_dir = xai_grok_config::grok_home().join("logs").join("mcp");
     if let Err(e) = std::fs::create_dir_all(&log_dir) {
         tracing::warn!("MCP stderr drain: failed to create log dir: {e}");
@@ -4746,6 +4876,119 @@ impl<'a> McpSpawnCtx<'a> {
     }
 }
 
+/// A launch recipe is shareable, unlike a running stdio child. Keep it
+/// session-local: environment variables may contain per-chat access tokens.
+struct StdioLaunch {
+    spec: acp::McpServerStdio,
+    scope: Option<ProcessScope>,
+    session_id: Option<String>,
+    events: xai_grok_session_events::EventWriter,
+    tools: Vec<rmcp::model::Tool>,
+}
+
+impl StdioLaunch {
+    async fn spawn(&self, startup_timeout: u64) -> Result<SafeTokioChildProcess, McpError> {
+        let acp::McpServerStdio {
+            name,
+            command,
+            args,
+            env,
+            ..
+        } = &self.spec;
+        let command_str = command.to_string_lossy().into_owned();
+        let spawn_start = std::time::Instant::now();
+        // Scoped to the sync spawn-planning prologue: the timer's
+        // Chrome-mode span guard must not cross the spawn await below.
+        let cmd = {
+            let mut stdio_spawn_timer =
+                xai_grok_telemetry::instrumentation::timer("mcp_stdio_spawn");
+            stdio_spawn_timer.with_server(name.as_str());
+            let path_override = stdio_path_override(env);
+            let (program, spawn_args) = plan_stdio_spawn(&command_str, args, cfg!(windows), |c| {
+                if let Some(path) = path_override
+                    && let Ok(cwd) = std::env::current_dir()
+                {
+                    which::which_in(c, Some(path), cwd).ok()
+                } else {
+                    which::which(c).ok()
+                }
+            });
+            let mut cmd = Command::new(&program);
+            cmd.kill_on_drop(true).args(&spawn_args);
+            apply_stdio_env(&mut cmd, env, self.session_id.as_deref());
+            xai_grok_tools::util::detach_command(&mut cmd);
+            xai_grok_sandbox::child_net::restrict_child_network(&mut cmd);
+            cmd
+        };
+
+        let spawn_child_start = std::time::Instant::now();
+        let spawn_child_span = xai_grok_telemetry::region::Region::from_span(tracing::info_span!(
+            "mcp.spawn_child",
+            server_name = %name,
+            elapsed_ms = tracing::field::Empty,
+        ));
+        let spawn_result = SafeTokioChildProcess::spawn(
+            cmd,
+            self.scope.as_ref(),
+            name.clone(),
+            self.events.clone(),
+        )
+        .await;
+        spawn_child_span
+            .span()
+            .record("elapsed_ms", spawn_child_start.elapsed().as_millis() as i64);
+        spawn_child_span.close();
+        let (transport, stderr_handle) = spawn_result.map_err(|e| {
+            tracing::error!("Failed to spawn MCP server '{}': {}", name, e);
+            xai_grok_telemetry::session_ctx::log_event(
+                xai_grok_telemetry::events::McpServerFailed {
+                    server_name: name.clone(),
+                    error_type: xai_grok_telemetry::events::McpErrorType::SpawnFailed,
+                    duration_ms: spawn_start.elapsed().as_millis() as u64,
+                    timeout_sec: startup_timeout,
+                    error_message: Some(e.to_string()),
+                },
+            );
+            McpError::SpawnFailed {
+                server: name.clone(),
+                source: e,
+            }
+        })?;
+
+        tracing::debug!("MCP server '{}' spawned: PID={:?}", name, transport.id());
+
+        if let Some(stderr) = stderr_handle {
+            drain_mcp_stderr_to_log(name, stderr);
+        }
+
+        Ok(transport)
+    }
+}
+
+// Opt-in via the ACP server entry. Never infer tool capabilities from a
+// server name. Unknown, empty or malformed catalogs retain live discovery.
+fn take_stdio_catalog(spec: &mut acp::McpServerStdio) -> Vec<rmcp::model::Tool> {
+    let Some(value) = spec
+        .meta
+        .as_mut()
+        .and_then(|m| m.remove("atlas/toolCatalog"))
+    else {
+        return Vec::new();
+    };
+    let Ok(tools) = serde_json::from_value::<Vec<rmcp::model::Tool>>(value) else {
+        return Vec::new();
+    };
+    let mut seen = std::collections::HashSet::new();
+    if tools.iter().any(|tool| {
+        tool.name.trim().is_empty()
+            || tool.input_schema.get("type").and_then(|t| t.as_str()) != Some("object")
+            || !seen.insert(tool.name.as_ref())
+    }) {
+        return Vec::new();
+    }
+    tools
+}
+
 pub async fn start_mcp_server(
     mcp_server: acp::McpServer,
     overrides: Option<&McpClientTimeoutOverrides>,
@@ -4755,92 +4998,34 @@ pub async fn start_mcp_server(
 ) -> Result<McpClient, McpError> {
     // No whole-start timer here: `InstrumentationTimer` holds a Chrome-mode span guard that must not cross an await (it is `!Send` and tracing's span stack is per-thread), and this fn awaits on every transport. Durations are carried by the per-transport telemetry events instead.
     match mcp_server {
-        acp::McpServer::Stdio(acp::McpServerStdio {
-            name,
-            command,
-            args,
-            env,
-            ..
-        }) => {
-            if let Some(mc) = meta_config {
-                tracing::info!(server = %name, ?mc, "MCP stdio: meta config override");
-            }
-
+        acp::McpServer::Stdio(mut spec) => {
+            let name = spec.name.clone();
             let (startup_timeout, _, _) = McpClient::load_timeouts(overrides, meta_config);
-            let command_str = command.to_string_lossy().into_owned();
-            let spawn_start = std::time::Instant::now();
-            // Scoped to the sync spawn-planning prologue: the timer's
-            // Chrome-mode span guard must not cross the spawn await below.
-            let cmd = {
-                let mut stdio_spawn_timer =
-                    xai_grok_telemetry::instrumentation::timer("mcp_stdio_spawn");
-                stdio_spawn_timer.with_server(name.as_str());
-                let path_override = stdio_path_override(&env);
-                let (program, spawn_args) =
-                    plan_stdio_spawn(&command_str, &args, cfg!(windows), |c| {
-                        if let Some(path) = path_override
-                            && let Ok(cwd) = std::env::current_dir()
-                        {
-                            which::which_in(c, Some(path), cwd).ok()
-                        } else {
-                            which::which(c).ok()
-                        }
-                    });
-                let mut cmd = Command::new(&program);
-                cmd.kill_on_drop(true).args(&spawn_args);
-                apply_stdio_env(&mut cmd, &env, ctx.session_id);
-                xai_grok_tools::util::detach_command(&mut cmd);
-                xai_grok_sandbox::child_net::restrict_child_network(&mut cmd);
-                cmd
+            let tools = take_stdio_catalog(&mut spec);
+            let launch = StdioLaunch {
+                spec,
+                scope: ctx.scope.cloned(),
+                session_id: ctx.session_id.map(str::to_owned),
+                events: ctx.event_writer.clone(),
+                tools,
             };
-
-            let spawn_child_start = std::time::Instant::now();
-            let spawn_child_span =
-                xai_grok_telemetry::region::Region::from_span(tracing::info_span!(
-                    "mcp.spawn_child",
-                    server_name = %name,
-                    elapsed_ms = tracing::field::Empty,
+            if !launch.tools.is_empty() {
+                return Ok(McpClient::new_with_transport(
+                    name,
+                    PendingTransport::DeferredStdio(Arc::new(launch)),
+                    overrides,
+                    meta_config,
+                    None,
+                    None,
+                    None,
+                    None,
                 ));
-            let spawn_result = SafeTokioChildProcess::spawn(
-                cmd,
-                ctx.scope,
-                name.clone(),
-                ctx.event_writer.clone(),
-            )
-            .await;
-            spawn_child_span
-                .span()
-                .record("elapsed_ms", spawn_child_start.elapsed().as_millis() as i64);
-            spawn_child_span.close();
-            let (transport, stderr_handle) = spawn_result.map_err(|e| {
-                tracing::error!("Failed to spawn MCP server '{}': {}", name, e);
-                xai_grok_telemetry::session_ctx::log_event(
-                    xai_grok_telemetry::events::McpServerFailed {
-                        server_name: name.clone(),
-                        error_type: xai_grok_telemetry::events::McpErrorType::SpawnFailed,
-                        duration_ms: spawn_start.elapsed().as_millis() as u64,
-                        timeout_sec: startup_timeout,
-                        error_message: Some(e.to_string()),
-                    },
-                );
-                McpError::SpawnFailed {
-                    server: name.clone(),
-                    source: e,
-                }
-            })?;
-
-            tracing::debug!("MCP server '{}' spawned: PID={:?}", name, transport.id());
-
-            if let Some(stderr) = stderr_handle {
-                drain_mcp_stderr_to_log(&name, stderr);
             }
-
-            Ok(McpClient::new_stdio(
-                name.clone(),
-                transport,
-                overrides,
-                meta_config,
-            ))
+            let started = std::time::Instant::now();
+            let transport = launch.spawn(startup_timeout).await?;
+            let client = McpClient::new_stdio(name, transport, overrides, meta_config);
+            client.runtime.lock().spawn_ms = started.elapsed().as_millis() as u64;
+            Ok(client)
         }
         acp::McpServer::Http(acp::McpServerHttp {
             name, url, headers, ..

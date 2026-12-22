@@ -93,6 +93,15 @@ pub enum SamplingEvent {
         metrics: InferenceLatencyStats,
     },
 
+    /// Actual usage from a rejected response. Never moves the context watermark.
+    DiscardedUsage {
+        request_id: RequestId,
+        model_id: Option<String>,
+        usage: Option<xai_grok_sampling_types::TokenUsage>,
+        cost_usd_ticks: Option<i64>,
+        duration_ms: u64,
+    },
+
     /// All server-reported doom-loop labels observed on an attempt that is being discarded before `Completed` can carry its response.
     /// Labels only; recovery policy remains encoded separately on `Retrying`.
     DoomLoopSignals {
@@ -166,6 +175,7 @@ impl SamplingEvent {
             | Self::ResponseStarted { request_id, .. }
             | Self::ReasoningCompleted { request_id, .. }
             | Self::Completed { request_id, .. }
+            | Self::DiscardedUsage { request_id, .. }
             | Self::DoomLoopSignals { request_id, .. }
             | Self::ImagesStripped { request_id, .. }
             | Self::Retrying { request_id, .. }

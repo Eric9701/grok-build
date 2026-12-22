@@ -1090,6 +1090,101 @@ fn messages_config(base_url: String) -> SamplerConfig {
     cfg
 }
 
+#[tokio::test]
+async fn tool_argument_recovery_is_bounded_and_accounts_discarded_attempts() {
+    // Repeat the same stream with and without a second failure and with
+    // callers that cannot retract partial output.
+    for (repeat, fail_twice, strict) in [
+        (false, false, false),
+        (false, true, false),
+        (true, false, false),
+        (true, true, false),
+        (false, false, true),
+    ] {
+        let counter = Arc::new(AtomicU32::new(0));
+        let hits = counter.clone();
+        let app = Router::new().route(
+            "/v1/messages",
+            post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                let attempt = hits.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    assert_eq!(body["max_tokens"], 32768);
+                    let events = if attempt == 0 || fail_twice {
+                        let mut events =
+                            sse::messages_api_events("", "kimi-for-coding", "max_tokens");
+                        events[1] = Event::default().data(json!({
+                        "type":"content_block_start","index":0,
+                        "content_block":{"type":"tool_use","name":"write","id":"call_1","input":{}}
+                    }).to_string());
+                        let fragment = if repeat {
+                            "loop".repeat(5000)
+                        } else {
+                            "{\"path\":".to_string()
+                        };
+                        events[2] = Event::default().data(
+                            json!({
+                                "type":"content_block_delta","index":0,
+                                "delta":{"type":"input_json_delta","partial_json":fragment}
+                            })
+                            .to_string(),
+                        );
+                        events
+                    } else {
+                        sse::messages_api_events("recovered", "kimi-for-coding", "end_turn")
+                    };
+                    Sse::new(stream::iter(
+                        events.into_iter().map(Ok::<_, std::convert::Infallible>),
+                    ))
+                }
+            }),
+        );
+        let server = MockServer::spawn(app).await;
+        let mut cfg = messages_config(server.base_url());
+        cfg.model = "kimi-for-coding".into();
+        cfg.max_completion_tokens = None;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let handle = SamplerActor::spawn(
+            cfg,
+            RetryPolicy {
+                retry_only_before_output: strict,
+                ..Default::default()
+            },
+            tx,
+        );
+        let result = handle
+            .submit_and_collect(RequestId::random(), user_request("edit"))
+            .await;
+        server.shutdown();
+        assert_eq!(counter.load(Ordering::SeqCst), if strict { 1 } else { 2 });
+        if fail_twice || strict {
+            assert!(result.is_err());
+        } else {
+            let (response, metrics) = result.unwrap();
+            assert_eq!(metrics.attempts, 2);
+            assert_eq!(response.assistant_text(), "recovered");
+            assert!(response.tool_calls().is_empty());
+        }
+        let mut discarded = 0;
+        let mut retries = 0;
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                SamplingEvent::DiscardedUsage { usage, .. } => {
+                    discarded += 1;
+                    assert_eq!(usage.map(|u| u.completion_tokens), (!repeat).then_some(5));
+                }
+                SamplingEvent::Retrying {
+                    attempt: 1,
+                    max_retries: 1,
+                    ..
+                } => retries += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(discarded, if fail_twice { 2 } else { 1 });
+        assert_eq!(retries, if strict { 0 } else { 1 });
+    }
+}
+
 /// Regression for the refusal-stop_reason incident.
 /// A well-formed stream terminated by `stop_reason: "refusal"` must produce a successful completion from EXACTLY ONE request, no retry storm.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

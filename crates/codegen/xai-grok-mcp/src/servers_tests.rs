@@ -5402,3 +5402,238 @@ async fn completed_tool_call_sends_no_cancellation() {
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     assert!(cancellations(&received).is_empty());
 }
+
+#[cfg(windows)]
+#[test]
+fn idle_mcp_pipes_leave_blocking_pool_available() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    // Dedicated runtime, deliberately too small even for a single pair of
+    // old-style pipe readers. Exercise real child stdio including shutdown.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(2)
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mut children = Vec::new();
+        for _ in 0..8 {
+            let mut cmd = Command::new("cmd.exe");
+            cmd.args(["/d", "/q", "/c", "echo out & echo err 1>&2 & set /p wait="])
+                .kill_on_drop(true);
+            xai_grok_tools::util::detach_command(&mut cmd);
+            let (mut child, stderr) = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                SafeTokioChildProcess::spawn(
+                    cmd,
+                    None,
+                    "test".into(),
+                    xai_grok_session_events::EventWriter::noop(),
+                ),
+            )
+            .await
+            .expect("idle stdio must not starve child launches")
+            .unwrap();
+            let mut err = stderr.unwrap();
+            let reader = tokio::spawn(async move {
+                let mut bytes = Vec::new();
+                err.read_to_end(&mut bytes).await.unwrap();
+                bytes
+            });
+            let stdin = child.transport.write.clone();
+            let stdout = tokio::spawn(async move {
+                let mut bytes = Vec::new();
+                child.transport.read.read_to_end(&mut bytes).await.unwrap();
+                bytes
+            });
+            // Hold stdin separately until after the file probe.
+            children.push((reader, stdout, stdin));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            tokio::fs::metadata("Cargo.toml"),
+        )
+        .await
+        .expect("idle stdio must not starve file I/O")
+        .unwrap();
+        for (reader, stdout, stdin) in children {
+            stdin
+                .lock()
+                .await
+                .as_mut()
+                .unwrap()
+                .write_all(b"ok\r\n")
+                .await
+                .unwrap();
+            let (err, out) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                tokio::join!(reader, stdout)
+            })
+            .await
+            .unwrap();
+            assert_eq!(String::from_utf8(err.unwrap()).unwrap().trim(), "err");
+            assert_eq!(String::from_utf8(out.unwrap()).unwrap().trim(), "out");
+        }
+    });
+}
+
+#[test]
+fn bad_stdio_catalog_falls_back_to_live_discovery() {
+    let tool = serde_json::json!({"name":"probe","inputSchema":{"type":"object"}});
+    for value in [
+        serde_json::json!([]),
+        serde_json::json!([tool, tool]),
+        serde_json::json!([{"name":"broken"}]),
+    ] {
+        let mut spec = acp::McpServerStdio::new("fixture", PathBuf::from("fixture"));
+        spec.meta = Some(
+            serde_json::json!({"atlas/toolCatalog": value,"other":true})
+                .as_object()
+                .unwrap()
+                .clone(),
+        );
+        assert!(take_stdio_catalog(&mut spec).is_empty());
+        assert_eq!(spec.meta.unwrap()["other"], true);
+    }
+}
+
+#[tokio::test]
+async fn stdio_catalog_defers_spawn_until_concurrent_first_calls() {
+    crate::isolate_grok_home_for_tests();
+    let Ok(node) = which::which("node") else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let marker = tmp.path().join("launches");
+    let script = r#"
+        require('node:fs').appendFileSync(process.argv[1], 'started\n');
+        require('node:readline').createInterface({input:process.stdin}).on('line', line => {
+            const q = JSON.parse(line);
+            if (q.id === undefined) return;
+            const result = q.method === 'initialize'
+                ? {protocolVersion:q.params.protocolVersion,capabilities:{tools:{}},serverInfo:{name:'fixture',version:'1'}}
+                : q.method === 'tools/list'
+                ? {tools:[{name:'probe',inputSchema:{type:'object'}}]}
+                : {content:[{type:'text',text:'ok'}]};
+            console.log(JSON.stringify({jsonrpc:'2.0',id:q.id,result}));
+        });
+    "#;
+    let server = serde_json::from_value(serde_json::json!({
+        "name":"fixture","command":node,"args":["-e",script,marker],"env":[],
+        "_meta":{"atlas/toolCatalog":[{"name":"probe","inputSchema":{"type":"object"}}]}
+    }))
+    .unwrap();
+    let events = xai_grok_session_events::EventWriter::noop();
+    let client = start_mcp_server(server, None, None, None, &McpSpawnCtx::standalone(&events))
+        .await
+        .unwrap();
+    let state = Arc::new(Mutex::new(McpState::new(vec![])));
+    assert!(client.is_deferred().await);
+    assert!(client.tools_available().await);
+    assert_eq!(
+        client
+            .get_tool_registrations(state.clone())
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        client
+            .materialize_descriptors(&tmp.path().join("tools"))
+            .await
+            .unwrap(),
+        1
+    );
+    let client = Arc::new(client);
+    state
+        .lock()
+        .await
+        .shared_clients
+        .insert("fixture".into(), client.clone());
+    for _ in 0..2 {
+        let rows = McpState::runtime_snapshot(&state).await;
+        assert_eq!(rows[0].state, "deferred");
+        assert_eq!(rows[0].tool_count, 1);
+        assert_eq!(rows[0].calls, 0);
+        assert_eq!(rows[0].pid, None);
+    }
+    assert!(!marker.exists());
+    let (a, b) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(
+            client.call_tool("probe", serde_json::json!({})),
+            client.call_tool("probe", serde_json::json!({}))
+        )
+    })
+    .await
+    .unwrap();
+    for reply in [a, b] {
+        assert_eq!(reply.unwrap().content[0].as_text().unwrap().text, "ok");
+    }
+    let rows = McpState::runtime_snapshot(&state).await;
+    assert_eq!(rows[0].state, "running");
+    assert!(rows[0].pid.is_some());
+    assert!(rows[0].startup_ms.is_some());
+    assert_eq!(rows[0].calls, 2);
+    assert!(rows[0].last_call_ms.is_some());
+    assert!(!rows[0].last_call_failed);
+    assert!(!client.is_deferred().await);
+    assert!(client.is_ready().await);
+    assert_eq!(client.get_tool_registrations(state).await.unwrap().len(), 1);
+    assert_eq!(std::fs::read_to_string(marker).unwrap(), "started\n");
+}
+
+#[tokio::test]
+async fn deferred_stdio_can_retry_after_a_failed_launch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let server = serde_json::from_value(serde_json::json!({
+        "name":"fixture","command":tmp.path().join("missing"),"args":[],"env":[],
+        "_meta":{"atlas/toolCatalog":[{"name":"probe","inputSchema":{"type":"object"}}]}
+    }))
+    .unwrap();
+    let events = xai_grok_session_events::EventWriter::noop();
+    let client = start_mcp_server(server, None, None, None, &McpSpawnCtx::standalone(&events))
+        .await
+        .unwrap();
+    let state = Mutex::new(McpState::new(vec![]));
+    let client = Arc::new(client);
+    state
+        .lock()
+        .await
+        .shared_clients
+        .insert("fixture".into(), client.clone());
+    for _ in 0..2 {
+        assert!(matches!(
+            client.ensure_initialized().await,
+            Err(McpError::SpawnFailed { .. })
+        ));
+        let rows = McpState::runtime_snapshot(&state).await;
+        assert_eq!(rows[0].state, "spawnFailed");
+        assert_eq!(rows[0].pid, None);
+        assert!(client.is_deferred().await);
+        assert_eq!(client.state_kind().await, ClientStateKind::Pending);
+    }
+}
+
+#[tokio::test]
+async fn runtime_snapshot_never_exposes_config_or_raw_failures() {
+    let mut state = McpState::new(vec![make_stdio_server("failed", "sensitive-launch")]);
+    state.record_init_failure("failed", false, Some("sensitive-error".into()));
+    state.record_init_failure("private", true, None);
+    let client = Arc::new(McpClient::stub("fixture"));
+    state
+        .shared_clients
+        .insert("fixture".into(), client.clone());
+    let first = client.record_call();
+    let second = client.record_call();
+    client.finish_call(second, true);
+    client.finish_call(first, false);
+    let rows = McpState::runtime_snapshot(&Mutex::new(state)).await;
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0].state, "failed");
+    assert_eq!(rows[1].calls, 2);
+    assert!(rows[1].last_call_failed);
+    assert_eq!(rows[2].state, "auth");
+    let wire = serde_json::to_string(&rows).unwrap();
+    assert!(!wire.contains("sensitive"));
+    assert!(wire.contains("lastCallMs"));
+}

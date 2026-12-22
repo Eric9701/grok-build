@@ -347,9 +347,13 @@ impl InitPass {
             elapsed_ms = elapsed.as_millis() as u64,
             timeout_sec,
             tool_count = registrations.len(),
-            "MCP handshake succeeded",
+            "MCP tools registered",
         );
         let client = self.arm_liveness_watcher(&server).await;
+        let deferred = match &client {
+            Some(c) => c.is_deferred().await,
+            None => false,
+        };
         let tool_count = registrations.len() as u32;
         let tool_prefix = format!(
             "{}{}",
@@ -383,6 +387,15 @@ impl InitPass {
         .await?;
         self.notify_tools_changed();
 
+        if deferred {
+            tracing::info!(
+                server,
+                tool_count,
+                "registered MCP catalog; stdio start deferred"
+            );
+            self.tally.add_connected(tool_count);
+            return Ok(());
+        }
         let transport = self.transport(&server);
         let transport_kind = match transport {
             "stdio" => xai_grok_telemetry::events::McpTransport::Stdio,
@@ -606,12 +619,14 @@ async fn run_handshake(
     let server = client.server_name().to_string();
     let start = std::time::Instant::now();
     let timeout_sec = client.startup_timeout_sec();
-    events.emit(xai_grok_session_events::Event::McpServerStarting {
-        server_name: server.clone(),
-        transport,
-        target,
-        timeout_sec,
-    });
+    if !client.is_deferred().await {
+        events.emit(xai_grok_session_events::Event::McpServerStarting {
+            server_name: server.clone(),
+            transport,
+            target,
+            timeout_sec,
+        });
+    }
     if let Some(tx) = event_tx {
         client.set_event_tx(Some(tx));
     }

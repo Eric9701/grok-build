@@ -48,8 +48,7 @@ use crate::types::tool::{ToolKind, ToolNamespace};
 const MIGRATION_FALLBACK: bool = true;
 
 /// Default max time to wait for the user to answer the questionnaire (all questions in this tool
-/// call share one timer): 30 minutes. On expiry the tool returns the same skipped/cancel text as a
-/// user dismiss (`format::unanswered_text`), not a tool failure.
+/// call share one timer): 30 minutes. Expiry is distinct from explicit dismissal.
 pub const RESPONSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 
 /// Default for `timeout_enabled` across every resolver tier and settings surface: the questionnaire
@@ -381,8 +380,27 @@ impl xai_tool_runtime::Tool for AskUserQuestionTool {
         // ── Step 3: Create oneshot ──────────────────────────────────────
         let (result_tx, result_rx) = tokio::sync::oneshot::channel();
 
+        let params = resources
+            .lock()
+            .await
+            .get::<crate::types::resources::Params<AskUserQuestionParams>>()
+            .map(|p| p.0)
+            .unwrap_or_default();
+        let wait = params.wait_budget();
+        let deadline = wait.and_then(|d| tokio::time::Instant::now().checked_add(d));
+        let expires_at_ms = wait.and_then(|d| {
+            std::time::SystemTime::now()
+                .checked_add(d)?
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()?
+                .as_millis()
+                .try_into()
+                .ok()
+        });
+
         // ── Step 4: Send UserQuestionRequest ────────────────────────────
         let request = types::UserQuestionRequest {
+            expires_at_ms,
             tool_call_id: ctx.call_id.as_str().to_owned(),
             questions: input.questions.clone(),
             result_tx,
@@ -395,8 +413,8 @@ impl xai_tool_runtime::Tool for AskUserQuestionTool {
             ));
         }
 
-        // ── Step 5: Emit UserQuestionAsked + read the wait budget ───────
-        let params = {
+        // ── Step 5: Emit UserQuestionAsked ───────
+        {
             let questions_json = serde_json::to_value(&input.questions)
                 .unwrap_or_else(|_| serde_json::Value::Array(vec![]));
             let res = resources.lock().await;
@@ -406,14 +424,7 @@ impl xai_tool_runtime::Tool for AskUserQuestionTool {
                     questions_json,
                 });
             }
-            // Shell-injected params win; absent or unset fields keep the legacy
-            // env→default budget so non-shell registry consumers are unchanged.
-            res.get::<crate::types::resources::Params<AskUserQuestionParams>>()
-                .map(|p| p.0)
-                .unwrap_or_default()
-        };
-        let wait = params.wait_budget();
-        // One wording for both unanswered paths (cancel + timeout below).
+        }
         let unanswered = format::unanswered_text(params.non_interactive.unwrap_or(false));
         tracing::info!(
             question_count,
@@ -424,8 +435,8 @@ impl xai_tool_runtime::Tool for AskUserQuestionTool {
         // ── Step 6: Block on the oneshot result (whole batch, one timer) ─ A single pending-decision timeout covers the
         // questionnaire, not per question: N questions in one call share one wait. A `None` budget (`timeout_enabled = false`)
         // runs the same await with no timer, normalized into the timed shape so one match handles both.
-        let outcome = match wait {
-            Some(dur) => tokio::time::timeout(dur, result_rx).await,
+        let outcome = match deadline {
+            Some(at) => tokio::time::timeout_at(at, result_rx).await,
             None => Ok(result_rx.await),
         };
         let result = match outcome {
@@ -442,10 +453,14 @@ impl xai_tool_runtime::Tool for AskUserQuestionTool {
                     timeout_secs = ?wait.map(|d| d.as_secs()),
                     "User question timed out; continuing without answers"
                 );
-                // Drop the oneshot receiver on return. The shell coordinator races `result_tx.closed()` against ACP so it unblocks and
-                // can open the next questionnaire (stale UI is cancelled when a new ext_method arrives). Same model text as cancel.
+                // Closing the receiver also resolves the matching ACP interaction.
                 return Ok(AskUserQuestionOutput::UserAnswered {
-                    message: unanswered.to_string(),
+                    message: if params.non_interactive.unwrap_or(false) {
+                        format::NO_OPERATOR_TEXT
+                    } else {
+                        format::TIMEOUT_TEXT
+                    }
+                    .to_string(),
                 });
             }
         };
@@ -911,7 +926,7 @@ mod tests {
         }
     }
 
-    /// Whole questionnaire (multi-question batch) shares one 6-minute timer.
+    /// Whole questionnaire (multi-question batch) shares one deadline.
     /// No `Params` injected — pins the legacy env→default budget for
     /// consumers that never resolve `[toolset.ask_user_question]`.
     #[tokio::test(start_paused = true)]
@@ -941,6 +956,7 @@ mod tests {
 
         let request = rx.recv().await.expect("should receive request");
         assert_eq!(request.questions.len(), 2);
+        assert!(request.expires_at_ms.is_some());
         // Advance past the *effective* budget (honors env override if set).
         let wait = response_timeout();
         tokio::time::advance(wait + std::time::Duration::from_secs(1)).await;
@@ -948,12 +964,9 @@ mod tests {
         let result = handle.await.unwrap().unwrap();
         match result {
             AskUserQuestionOutput::UserAnswered { message } => {
-                assert_eq!(message, format::CANCEL_TEXT);
+                assert_eq!(message, format::TIMEOUT_TEXT);
             }
-            other => panic!(
-                "Expected UserAnswered with skip/cancel text, got {:?}",
-                other
-            ),
+            other => panic!("Expected UserAnswered with timeout text, got {:?}", other),
         }
     }
 
@@ -1038,10 +1051,9 @@ mod tests {
         );
     }
 
-    /// A short shell-resolved budget fires with the same silent-skip text as
-    /// a user dismiss.
+    /// A timeout must never be attributed to an explicit user decision.
     #[tokio::test(start_paused = true)]
-    async fn short_params_timeout_fires_with_cancel_text() {
+    async fn short_params_timeout_fires_with_timeout_text() {
         let (shared, mut rx) = resources_with_sender_and_params(AskUserQuestionParams {
             timeout_enabled: Some(true),
             timeout_secs: Some(5),
@@ -1068,9 +1080,9 @@ mod tests {
         let result = handle.await.unwrap().unwrap();
         match result {
             AskUserQuestionOutput::UserAnswered { message } => {
-                assert_eq!(message, format::CANCEL_TEXT);
+                assert_eq!(message, format::TIMEOUT_TEXT);
             }
-            other => panic!("Expected UserAnswered with cancel text, got {:?}", other),
+            other => panic!("Expected UserAnswered with timeout text, got {:?}", other),
         }
     }
 
@@ -1103,6 +1115,7 @@ mod tests {
         });
 
         let request = rx.recv().await.expect("should receive request");
+        assert!(request.expires_at_ms.is_none());
         // Far past both the default and any env-overridden budget.
         tokio::time::advance(RESPONSE_TIMEOUT.max(response_timeout()) * 4).await;
 

@@ -725,7 +725,7 @@ impl SessionActor {
         let mut connected_names: std::collections::HashSet<String> =
             server_summaries.iter().map(|s| s.name.clone()).collect();
         for (name, client) in clients {
-            if client.is_ready().await {
+            if client.tools_available().await {
                 connected_names.insert(name);
             }
         }

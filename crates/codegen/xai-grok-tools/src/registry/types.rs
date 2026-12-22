@@ -644,6 +644,7 @@ impl ToolRegistryBuilder {
                 grok_build::search_replace::SearchReplaceParams,
             >();
         b.register_with_params::<grok_build::ListDirTool, grok_build::list_dir::ListDirParams>();
+        b.register::<grok_build::GlobTool>();
         b.register_with_params::<grok_build::GrepTool, grok_build::grep::GrepParams>();
         b.register::<grok_build::KillTaskTool>();
         b.register::<grok_build::KillTerminalCommandTool>();
@@ -1391,6 +1392,68 @@ impl FinalizedToolset {
             version: tool.contract_version.clone(),
         })
     }
+    /// Correct known model spellings before registration and policy checks.
+    /// An exact tool (including MCP) always wins. Never expose a disabled or renamed tool.
+    pub fn normalize_model_tool_call(
+        &self,
+        name: &str,
+        arguments: &str,
+    ) -> Option<(&'static str, String)> {
+        let (canonical, id) = match name {
+            "run_command" | "terminal_command" => ("run_terminal_command", "run_terminal_cmd"),
+            "kill_command_or_subagent_output" => ("kill_command_or_subagent", "kill_task"),
+            _ => return None,
+        };
+        {
+            let tools = self.tools.read();
+            if tools.iter().any(|t| t.client_name == name) {
+                return None;
+            }
+            tools.iter().find(|t| {
+                t.client_name == canonical
+                    && t.registry_id == id
+                    && (t.namespace == "GrokBuild"
+                        || (id == "run_terminal_cmd" && t.namespace == "GrokBuildConcise"))
+            })?;
+        }
+        // Serde also accepts positional arrays for structs. Only named arguments are safe here.
+        if !arguments.trim_start().starts_with('{') {
+            return None;
+        }
+        // Reject unfamiliar options instead of silently losing execution constraints.
+        // Typed decoding also rejects duplicate command or task_id keys.
+        #[derive(serde::Deserialize, serde::Serialize)]
+        #[serde(deny_unknown_fields)]
+        struct Command {
+            command: String,
+            #[serde(default)]
+            description: String,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            timeout: Option<serde_json::Value>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            background: Option<serde_json::Value>,
+        }
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Kill {
+            task_id: String,
+        }
+        let args = if id == "kill_task" {
+            let kill: Kill = serde_json::from_str(arguments).ok()?;
+            if kill.task_id.trim().is_empty() {
+                return None;
+            }
+            arguments.to_owned()
+        } else {
+            let command: Command = serde_json::from_str(arguments).ok()?;
+            if command.command.trim().is_empty() {
+                return None;
+            }
+            serde_json::to_string(&command).ok()?
+        };
+        Some((canonical, args))
+    }
+
     /// Client-facing name for a canonical registry ID, honoring name overrides.
     pub fn tool_name_for_registry_id(&self, registry_id: &str) -> Option<String> {
         self.tools
@@ -2575,6 +2638,88 @@ mod tests {
             Some("run_terminal_cmd")
         );
     }
+    #[tokio::test]
+    async fn model_tool_aliases_require_active_builtins_and_unambiguous_inputs() {
+        let tmp = TempDir::new().unwrap();
+        let build = |read_name: &str, run_name: &str| {
+            ToolRegistryBuilder::new()
+                .finalize(
+                    ToolServerConfig {
+                        tools: vec![
+                            ToolConfig::from_id("GrokBuild:read_file".to_string())
+                                .with_name(read_name),
+                            ToolConfig::from_id("GrokBuild:run_terminal_cmd".to_string())
+                                .with_name(run_name),
+                            ToolConfig::from_id("GrokBuild:get_task_output".to_string()),
+                            ToolConfig::from_id("GrokBuild:kill_task".to_string())
+                                .with_name("kill_command_or_subagent"),
+                        ],
+                        behavior_preset: None,
+                    },
+                    test_session_context(&tmp),
+                )
+                .unwrap()
+        };
+        let tools = build("read_file", "run_terminal_command");
+        let cmd = r#"{"command":"echo ok","description":"test"}"#;
+        for name in ["run_command", "terminal_command"] {
+            for input in [cmd, r#"{"command":"echo ok"}"#] {
+                let (canonical, args) = tools.normalize_model_tool_call(name, input).unwrap();
+                assert_eq!(canonical, "run_terminal_command");
+                tools
+                    .try_parse(canonical, &serde_json::from_str(&args).unwrap())
+                    .await
+                    .unwrap();
+            }
+            for bad in [
+                "{}",
+                r#"{"command":"x","cwd":"elsewhere"}"#,
+                r#"{"command":"x","command":"y"}"#,
+            ] {
+                assert_eq!(tools.normalize_model_tool_call(name, bad), None);
+            }
+        }
+        let kill = "kill_command_or_subagent_output";
+        let task = r#"{"task_id":"abc"}"#;
+        assert_eq!(
+            tools.normalize_model_tool_call(kill, task),
+            Some(("kill_command_or_subagent", task.to_owned()))
+        );
+        for invalid in [
+            r#"["abc"]"#,
+            r#"{"task_id":"abc","block":true}"#,
+            r#"{"task_id":"  "}"#,
+            r#"{"task_id":"a","task_id":"b"}"#,
+            "invalid",
+        ] {
+            assert_eq!(tools.normalize_model_tool_call(kill, invalid), None);
+        }
+        for key in ["path", "file_path", "target_file"] {
+            tools
+                .try_parse("read_file", &serde_json::json!({(key):"a.txt"}))
+                .await
+                .unwrap();
+        }
+        assert!(
+            tools
+                .try_parse(
+                    "read_file",
+                    &serde_json::json!({"path":"a","target_file":"b"})
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            build("run_command", "run_terminal_command")
+                .normalize_model_tool_call("run_command", cmd),
+            None
+        );
+        assert_eq!(
+            build("read_file", "other").normalize_model_tool_call("run_command", cmd),
+            None
+        );
+    }
+
     /// `merge_tool_meta` (the harness emission path) must stamp `x.ai/tool` for a
     /// known tool while preserving existing markers, and leave meta untouched for
     /// an unknown tool.

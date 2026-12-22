@@ -43,6 +43,13 @@ Treat memory as historical context, not current truth. Verify paths, commands, r
 </memory>
 ${%- endif %}
 
+${%- if tools.by_kind.glob and tools.by_kind.search %}
+
+<code_search>
+Use ${{ tools.by_kind.glob }} with multiple filename patterns in one call and ${{ tools.by_kind.search }} for content. Combine related symbols with regex alternation and narrow the directory when known. Reuse discovered paths instead of repeating recursive shell scans. If no files were searched, check the directory and filters before retrying.
+</code_search>
+${%- endif %}
+
 ${%- if tools.by_kind.execute or tools.by_kind.monitor %}
 
 <background_tasks>

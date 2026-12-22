@@ -43,6 +43,22 @@ const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 300;
 /// Public result returned by `SamplerHandle::submit_and_collect`.
 pub type CompletionResult = Result<(ConversationResponse, InferenceLatencyStats), SamplingError>;
 
+#[derive(Debug, PartialEq, Eq)]
+enum ToolFailure {
+    BeforeDispatch,
+    HostedToolObserved,
+}
+
+impl ToolFailure {
+    fn from_attempt(tools: &super::tool_arguments::ToolArguments) -> Self {
+        if tools.backend_tool {
+            Self::HostedToolObserved
+        } else {
+            Self::BeforeDispatch
+        }
+    }
+}
+
 #[derive(Debug)]
 enum AttemptOutcome {
     /// Stream emitted [`SamplingEvent::Completed`] with a non-empty response.
@@ -61,6 +77,8 @@ enum AttemptOutcome {
     /// The captured raw error is what the retry loop classifies.
     /// If no rich error was captured (e.g. the failure was synthesised inside the L2 transform), `error` was rebuilt from the [`SamplingErrorInfo`].
     Failed {
+        // Some only for locally detected repetition or a length-truncated tool stream.
+        tool_failure: Option<ToolFailure>,
         error: SamplingError,
         doom_loop_signals: Vec<String>,
         recovery_items: Vec<xai_grok_sampling_types::ConversationItem>,
@@ -126,12 +144,13 @@ pub(crate) async fn run_request_task(
     let doom_policy = config.doom_loop_recovery;
     let doom_max_retries = doom_policy.map_or(0, |p| p.max_retries);
     let mut doom_retry_count: u32 = 0;
+    let mut tool_retries = 0;
     let output_observed = Arc::new(AtomicBool::new(false));
 
     loop {
         sampling_span.record(
             "total_attempts",
-            (retry_count + doom_retry_count + 1) as i64,
+            (retry_count + doom_retry_count + tool_retries + 1) as i64,
         );
         if cancel_token.is_cancelled() {
             handle_cancellation(&event_tx, &request_id, &mut completion);
@@ -181,7 +200,7 @@ pub(crate) async fn run_request_task(
                         .iter()
                         .map(|signal| signal.raw.clone()),
                 );
-                metrics.attempts = retry_count + doom_retry_count + 1;
+                metrics.attempts = retry_count + doom_retry_count + tool_retries + 1;
                 if let Some(policy) = doom_policy {
                     let confident = policy.confident_triggers(&response.doom_loop_signals);
                     if !confident.is_empty() {
@@ -255,11 +274,29 @@ pub(crate) async fn run_request_task(
                 }
             }
             AttemptOutcome::Failed {
+                tool_failure,
                 error,
                 doom_loop_signals,
                 recovery_items,
             } => {
                 completion.merge_doom_loop_signals(doom_loop_signals);
+                // A rejected local tool call has not reached dispatch. Resample the
+                // original request once, without replaying the truncated JSON.
+                // Never fall through to the separate provider doom-loop budget.
+                if let Some(failure) = tool_failure {
+                    if failure == ToolFailure::BeforeDispatch
+                        && tool_retries == 0
+                        && max_retries > 0
+                        && !retry_policy.retry_only_before_output
+                    {
+                        tool_retries += 1;
+                        emit_retrying(&event_tx, &request_id, 1, 1, &error);
+                        continue;
+                    }
+                    let queued = emit_failed(&event_tx, &request_id, &error);
+                    send_completion(&mut completion, Err(error), queued);
+                    return request_id;
+                }
                 // Doom-loop resamples run on their own budget and never consult the transport classifier
                 // No classifier change can silently debit the transport budget for a doom failure
                 if let SamplingError::DoomLoopDetected { .. } = &error {
@@ -671,6 +708,8 @@ async fn drive_l2(
     length_policy: xai_grok_sampling_types::LengthPolicy,
 ) -> AttemptOutcome {
     let mut l2 = pin!(l2);
+    let mut tools = super::tool_arguments::ToolArguments::default();
+    let started_at = std::time::Instant::now();
     let mut doom_loop_signals = Vec::new();
     let mut await_first_output_span = Some(tracing::info_span!("sampling.await_first_output"));
     loop {
@@ -694,11 +733,21 @@ async fn drive_l2(
                             triggers: all_triggers.clone(),
                         });
                     }
+                    let discarded = SamplingEvent::DiscardedUsage {
+                        request_id: request_id.clone(),
+                        model_id: response.assistant().and_then(|a| a.model_id.clone()),
+                        usage: response.usage.clone(),
+                        cost_usd_ticks: response.cost_usd_ticks,
+                        duration_ms: metrics.time_to_last_byte_ms,
+                    };
+                    let has_tool = tools.started || !response.tool_calls().is_empty();
                     // Doom outranks the truncation/empty classes: a confident loop poisons the attempt whatever else it looks like
                     if let Some(policy) = doom_check {
                         let triggers = policy.confident_triggers(&response.doom_loop_signals);
                         if !triggers.is_empty() {
+                            let _ = event_tx.send(discarded);
                             return AttemptOutcome::Failed {
+                                tool_failure: None,
                                 error: SamplingError::DoomLoopDetected {
                                     triggers,
                                     aborted_at_chunk: None,
@@ -714,7 +763,9 @@ async fn drive_l2(
                         match crate::client::apply_length_policy(length_policy, *response) {
                             Ok(response) => Box::new(response),
                             Err(error) => {
+                                let _ = event_tx.send(discarded);
                                 return AttemptOutcome::Failed {
+                                    tool_failure: has_tool.then(|| ToolFailure::from_attempt(&tools)),
                                     error,
                                     doom_loop_signals: all_triggers,
                                     recovery_items: Vec::new(),
@@ -727,6 +778,7 @@ async fn drive_l2(
                     let content_filtered = response.stop_reason
                         == Some(xai_grok_sampling_types::StopReason::ContentFilter);
                     if !content_filtered && let Some(reason) = response.empty_reason() {
+                        let _ = event_tx.send(discarded);
                         let context = build_empty_context(reason, &response);
                         return AttemptOutcome::Empty {
                             context,
@@ -748,6 +800,7 @@ async fn drive_l2(
                         Vec::new()
                     };
                     return AttemptOutcome::Failed {
+                        tool_failure: None,
                         error,
                         doom_loop_signals,
                         recovery_items,
@@ -764,7 +817,29 @@ async fn drive_l2(
                     match &other {
                         SamplingEvent::ChannelToken {channel: crate::events::SamplingChannel::Text,..} => crate::inference::output(false),
                         SamplingEvent::ChannelToken {channel: crate::events::SamplingChannel::Reasoning,..} => crate::inference::reasoning(),
-                        SamplingEvent::ToolCallDelta {..} => crate::inference::output(true),
+                        SamplingEvent::BackendToolCallStarted { .. }
+                        | SamplingEvent::BackendToolCallCompleted { .. } => tools.backend_tool = true,
+                        SamplingEvent::ToolCallDelta {tool_index, arguments_delta, ..} => {
+                            crate::inference::output(true);
+                            if tools.observe(*tool_index, arguments_delta.as_deref().unwrap_or_default()) {
+                                let _ = event_tx.send(SamplingEvent::DiscardedUsage {
+                                    request_id: request_id.clone(),
+                                    model_id: None,
+                                    usage: None,
+                                    cost_usd_ticks: None,
+                                    duration_ms: started_at.elapsed().as_millis() as u64,
+                                });
+                                return AttemptOutcome::Failed {
+                                    tool_failure: Some(ToolFailure::from_attempt(&tools)),
+                                    error: SamplingError::DoomLoopDetected {
+                                        triggers: vec!["sustained_repetition@tool_arguments".into()],
+                                        aborted_at_chunk: None,
+                                    },
+                                    doom_loop_signals,
+                                    recovery_items: Vec::new(),
+                                };
+                            }
+                        },
                         _ => {}
                     }
                     if matches!(
@@ -784,6 +859,7 @@ async fn drive_l2(
                     // L2 streams always terminate with Completed or Failed
                     // Reaching None means the producer was dropped without termination; treat it as a synthetic transport error
                     return AttemptOutcome::Failed {
+                        tool_failure: None,
                         error: SamplingError::EventStreamError(
                             "stream dropped without terminal event".to_string(),
                         ),

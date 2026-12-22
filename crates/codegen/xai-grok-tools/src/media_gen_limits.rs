@@ -37,6 +37,7 @@ pub fn max_calls_per_batch(kind: ToolKind, limits: &MediaGenBatchLimits) -> Opti
         | ToolKind::Edit
         | ToolKind::Delete
         | ToolKind::ListDir
+        | ToolKind::Glob
         | ToolKind::Write
         | ToolKind::Move
         | ToolKind::Search

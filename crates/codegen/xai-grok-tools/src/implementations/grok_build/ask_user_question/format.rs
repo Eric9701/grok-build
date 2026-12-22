@@ -15,6 +15,9 @@ use super::types::QuestionAnnotation;
 
 // ── Path D: Cancel ──────────────────────────────────────────────────────
 
+/// The timer elapsed without a user decision.
+pub const TIMEOUT_TEXT: &str = "The question timed out without an answer. No decision or approval was provided. Ask again if the task requires confirmation.";
+
 /// Tool result text when the user cancels / dismisses the question UI. Cancel is a normal user
 /// decision, not a tool failure, so this is a purpose-built message rather than a generic
 /// permission-denial string.
@@ -24,7 +27,7 @@ pub const CANCEL_TEXT: &str = "User declined to answer the questions. Continue w
 /// (headless `-p`, SDK): there is no user, so "user declined" would be a lie.
 pub const NO_OPERATOR_TEXT: &str = "No user is available to answer questions in this non-interactive session. Continue with your best judgment; do not wait for clarification.";
 
-/// Single source for the unanswered (cancel / timeout) tool result text, so
+/// Single source for the cancelled tool result text, so
 /// the two paths cannot drift between interactive and non-interactive wording.
 pub fn unanswered_text(non_interactive: bool) -> &'static str {
     if non_interactive {

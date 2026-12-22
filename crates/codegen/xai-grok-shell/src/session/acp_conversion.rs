@@ -261,18 +261,28 @@ pub(crate) fn acp_tool_update(
                     .raw_output(raw_output_json(output, rewriter)),
             ))
         }
-        ToolOutput::GrepSearch(grep_search_output) => Some(acp::ToolCallUpdate::new(
-            acp::ToolCallId::new(Arc::from(tool_call_id)),
-            acp::ToolCallUpdateFields::new()
-                .status(Some(acp::ToolCallStatus::Completed))
-                .content(Some(vec![acp::ToolCallContent::from(
-                    acp::ContentBlock::Text(acp::TextContent::new(format!(
-                        "found {} matches",
-                        grep_search_output.match_count
-                    ))),
-                )]))
-                .raw_output(raw_output_json(output, rewriter)),
-        )),
+        ToolOutput::GrepSearch(grep) => {
+            let (status, text) = if output.is_error() {
+                (
+                    acp::ToolCallStatus::Failed,
+                    maybe_rewrite(rewriter, output.to_prompt_format()),
+                )
+            } else {
+                (
+                    acp::ToolCallStatus::Completed,
+                    format!("found {} matches", grep.match_count),
+                )
+            };
+            Some(acp::ToolCallUpdate::new(
+                acp::ToolCallId::new(Arc::from(tool_call_id)),
+                acp::ToolCallUpdateFields::new()
+                    .status(status)
+                    .content(Some(vec![acp::ToolCallContent::from(
+                        acp::ContentBlock::Text(acp::TextContent::new(text)),
+                    )]))
+                    .raw_output(raw_output_json(output, rewriter)),
+            ))
+        }
         ToolOutput::WebSearch(_) => Some(acp::ToolCallUpdate::new(
             acp::ToolCallId::new(Arc::from(tool_call_id)),
             acp::ToolCallUpdateFields::new()
@@ -748,6 +758,38 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
     use xai_grok_tools::types::output::*;
+
+    #[test]
+    fn grep_status_and_error_text_reach_acp_and_prompt() {
+        for (exit_code, stdout, stderr, expected) in [
+            (0, "ok", "", "found 1 matches"),
+            (1, "No matches found", "", "found 0 matches"),
+            (2, "No files were searched", "", "No files were searched"),
+            (-1, "", "spawn failed", "spawn failed"),
+            (-1, "timed out", "", "timed out"),
+        ] {
+            let output = ToolOutput::GrepSearch(GrepSearchOutput {
+                stdout: stdout.as_bytes().to_vec(),
+                stderr: stderr.as_bytes().to_vec(),
+                exit_code,
+                match_count: usize::from(exit_code == 0),
+                file_matches: vec![],
+            });
+            let update = acp_tool_update(&output, "grep", None, None).unwrap();
+            let status = if matches!(exit_code, 0 | 1) {
+                acp::ToolCallStatus::Completed
+            } else {
+                assert_eq!(output.to_prompt_format(), expected);
+                acp::ToolCallStatus::Failed
+            };
+            assert_eq!(update.fields.status, Some(status));
+            assert!(
+                serde_json::to_string(&update.fields.content)
+                    .unwrap()
+                    .contains(expected)
+            );
+        }
+    }
 
     #[test]
     fn test_acp_tool_update_send_subagent_message_outcomes_are_terminal() {

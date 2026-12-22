@@ -1,0 +1,2 @@
+# The embedded prompts are generated from exact template bytes.
+*.md text eol=lf

@@ -30,6 +30,8 @@ use crate::util::truncate::truncate_line;
 use serde::{Deserialize, Serialize};
 
 pub mod ripgrep;
+mod stats;
+use stats::SearchReader;
 
 // Re-export the shared GrokIntegerSchema from types module
 pub use crate::types::GrokIntegerSchema;
@@ -61,9 +63,8 @@ pub struct GrepSearchInput {
     )]
     pub glob: Option<String>,
 
-    /// Accepted on the wire when present; omitted from the JSON schema.
+    /// Default content. Use files_with_matches for paths only, or count for per-file counts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(skip)]
     pub output_mode: Option<OutputMode>,
 
     #[schemars(
@@ -241,6 +242,8 @@ impl crate::types::tool_metadata::ToolMetadata for GrepTool {
 
 - Full regex syntax, so escape literal special characters: `functionCall\(`, or `interface\{\}` to find interface{} in Go.
 - Pass ${{ params.search.pattern }} as a raw regex string — no surrounding quotes.
+- Combine related symbols in one regex (Foo|Bar) and use files_with_matches to locate files before reading specific ranges. Narrow path to the relevant source tree.
+- If no files were searched or a search failed, check path and filters before retrying. Avoid repeated recursive PowerShell scans.
 - Respects .gitignore unless you pass a broad glob like '--glob *'.
 - Only filter by '${{ params.search.type }}' or '${{ params.search.glob }}' when you are sure of the file type; import paths may not match source file types (.js vs .ts).
 - Output is ripgrep-style: ':' marks match lines, '-' marks context lines, grouped by file. Large results are capped and report "at least" counts.
@@ -327,7 +330,7 @@ impl xai_tool_runtime::Tool for GrepTool {
         let started = std::time::Instant::now();
         let GrepReady {
             mut child,
-            stdout_pipe,
+            mut stdout_pipe,
             stderr_pipe,
             config,
         } = match prepare_grep(&ctx, &input).await? {
@@ -339,7 +342,7 @@ impl xai_tool_runtime::Tool for GrepTool {
                 if out.exit_code < 0 {
                     tracing::Span::current().record("grep_reason", "spawn_failure");
                 }
-                return Ok(out);
+                return Ok(report_grep(&input, started, out));
             }
         };
         tracing::Span::current().record("effective_head_limit", config.effective_head_limit as u64);
@@ -349,7 +352,7 @@ impl xai_tool_runtime::Tool for GrepTool {
             // Read stdout until EOF, byte cap, or one line past the budget. Reading `effective_head_limit + 1` lines lets us
             // distinguish an exact-fit result (not truncated) from an overflowing one, so we never flag truncation when there are
             // exactly `effective_head_limit` lines — matching `finalize_grep`'s `> limit` check.
-            let (stdout_buf, stdout_truncated) = if let Some(stdout_pipe) = stdout_pipe {
+            let (stdout_buf, stdout_truncated) = if let Some(stdout_pipe) = &mut stdout_pipe {
                 read_rg_stdout_capped(stdout_pipe, config.effective_head_limit.saturating_add(1))
                     .await
             } else {
@@ -384,7 +387,11 @@ impl xai_tool_runtime::Tool for GrepTool {
                 tracing::warn!(timeout_secs = timeout.as_secs(), "grep timed out");
                 let _ = child.start_kill();
                 crate::util::reap_killed_search_child(&mut child).await;
-                return Ok(grep_timeout_output(timeout.as_secs()));
+                return Ok(report_grep(
+                    &input,
+                    started,
+                    grep_timeout_output(timeout.as_secs()),
+                ));
             }
         };
 
@@ -403,22 +410,56 @@ impl xai_tool_runtime::Tool for GrepTool {
             tracing::Span::current().record("grep_reason", "early_stop");
         }
         tracing::Span::current().record("wall_ms", started.elapsed().as_millis() as u64);
-        tracing::info!(
-            wall_ms = started.elapsed().as_millis() as u64,
-            early_kill = stdout_truncated,
-            effective_head_limit = config.effective_head_limit,
-            exit_code,
-            "grep finished"
-        );
-
-        Ok(finalize_grep(
-            stdout_buf,
-            stdout_truncated,
-            stderr_buf,
-            exit_code,
-            &config,
+        let (exit_code, stderr_buf) =
+            classify_empty_search(stdout_pipe.as_ref(), exit_code, stderr_buf);
+        Ok(report_grep(
+            &input,
+            started,
+            finalize_grep(stdout_buf, stdout_truncated, stderr_buf, exit_code, &config),
         ))
     }
+}
+
+fn classify_empty_search(
+    pipe: Option<&SearchReader<ChildStdout>>,
+    exit: i32,
+    stderr: Vec<u8>,
+) -> (i32, Vec<u8>) {
+    let files = pipe.and_then(|reader| reader.files);
+    tracing::debug!(rg_exit_code = exit, files_searched = ?files, "ripgrep scan");
+    if exit == 1 && files == Some(0) {
+        (2, b"No files were searched".to_vec())
+    } else {
+        (exit, stderr)
+    }
+}
+
+// Keep diagnostics consistent across streaming, non-streaming and early exits.
+// Do not log the query, source text or raw stderr (it can echo the regex).
+fn report_grep(
+    input: &GrepSearchInput,
+    start: std::time::Instant,
+    out: GrepSearchOutput,
+) -> GrepSearchOutput {
+    let reason = match out.exit_code {
+        0 => "matched",
+        1 => "no_match",
+        2 if out.stdout.starts_with(b"No files were searched") => "no_files",
+        -1 if out.stderr.is_empty() => "timeout_or_interrupted",
+        -1 => "spawn_failure",
+        _ => "search_error",
+    };
+    tracing::info!(
+        path = ?input.path,
+        glob = ?input.glob,
+        file_type = ?input.r#type,
+        wall_ms = start.elapsed().as_millis() as u64,
+        exit_code = out.exit_code,
+        matches = out.match_count,
+        reason,
+        "grep finished"
+    );
+    out
 }
 
 /// Streaming grep pipeline: spawn ripgrep, project each match line via
@@ -433,7 +474,7 @@ fn grep_progress_stream(
         let stream_started = std::time::Instant::now();
         let GrepReady {
             mut child,
-            stdout_pipe,
+            mut stdout_pipe,
             stderr_pipe,
             config,
         } = match prepare_grep(&ctx, &input).await {
@@ -446,7 +487,7 @@ fn grep_progress_stream(
                 if out.exit_code < 0 {
                     span.record("grep_reason", "spawn_failure");
                 }
-                yield xai_tool_runtime::ToolStreamItem::Terminal(Ok(out));
+                yield xai_tool_runtime::ToolStreamItem::Terminal(Ok(report_grep(&input, stream_started, out)));
                 return;
             }
             Err(e) => {
@@ -470,7 +511,7 @@ fn grep_progress_stream(
         let timeout = grep_timeout();
         let deadline_at = tokio::time::Instant::now() + timeout;
 
-        if let Some(mut stdout_pipe) = stdout_pipe {
+        if let Some(stdout_pipe) = &mut stdout_pipe {
             let mut tmp = [0u8; 8192];
             // Deadline rides the `select!` (can't wrap a yielding block).
             let deadline = tokio::time::sleep_until(deadline_at);
@@ -570,7 +611,7 @@ fn grep_progress_stream(
             // explicit notice, so the stream isn't contradicted; with
             // nothing streamed, fall back to the timeout-only card.
             if stdout_buf.is_empty() {
-                yield xai_tool_runtime::ToolStreamItem::Terminal(Ok(grep_timeout_output(secs)));
+                yield xai_tool_runtime::ToolStreamItem::Terminal(Ok(report_grep(&input, stream_started, grep_timeout_output(secs))));
             } else {
                 if let Some(p) = streamer.finish() {
                     yield xai_tool_runtime::ToolStreamItem::Progress(p);
@@ -585,7 +626,7 @@ fn grep_progress_stream(
                     .as_bytes(),
                 );
                 output.exit_code = -1;
-                yield xai_tool_runtime::ToolStreamItem::Terminal(Ok(output));
+                yield xai_tool_runtime::ToolStreamItem::Terminal(Ok(report_grep(&input, stream_started, output)));
             }
             return;
         }
@@ -630,19 +671,10 @@ fn grep_progress_stream(
             span.record("grep_reason", "early_stop");
         }
         span.record("wall_ms", wall_ms);
-        span.in_scope(|| {
-            tracing::info!(
-                wall_ms,
-                early_kill = stdout_truncated,
-                effective_head_limit = config.effective_head_limit,
-                exit_code,
-                "grep finished"
-            );
-        });
-
+        let (exit_code, stderr_buf) = classify_empty_search(stdout_pipe.as_ref(), exit_code, stderr_buf);
         let output =
             finalize_grep(stdout_buf, stdout_truncated, stderr_buf, exit_code, &config);
-        yield xai_tool_runtime::ToolStreamItem::Terminal(Ok(output));
+        yield xai_tool_runtime::ToolStreamItem::Terminal(Ok(report_grep(&input, stream_started, output)));
     })
 }
 
@@ -670,7 +702,7 @@ struct GrepFormatConfig {
 /// A spawned ripgrep ready to be read, plus the resolved formatting config.
 struct GrepReady {
     child: Child,
-    stdout_pipe: Option<ChildStdout>,
+    stdout_pipe: Option<SearchReader<ChildStdout>>,
     stderr_pipe: Option<ChildStderr>,
     config: GrepFormatConfig,
 }
@@ -709,13 +741,14 @@ async fn prepare_grep(
         display_cwd.as_deref(),
         input.path.as_deref().unwrap_or(""),
     );
+    tracing::debug!(root = %workdir.display(), glob = ?input.glob, deny_filters = deny_read_globs.len(), "grep search scope");
     // Use display_cwd for output paths so model sees stable paths.
     let display_base = display_cwd_or_cwd(&cwd, display_cwd.as_deref());
     let cwd_display = display_base.display().to_string();
     if let Err(error) = crate::types::memory_v2::validate_memory_v2_read(&resources, &workdir).await
     {
         return Ok(GrepStep::Early(GrepSearchOutput {
-            stdout: Vec::new(),
+            stdout: error.as_bytes().to_vec(),
             stderr: error.into_bytes(),
             exit_code: 2,
             match_count: 0,
@@ -758,7 +791,9 @@ async fn prepare_grep(
     let rg_exec = rg_path()?;
 
     let mut cmd = Command::new(rg_exec);
-    cmd.arg("--heading")
+    cmd.arg("--no-config")
+        .arg("--stats")
+        .arg("--heading")
         .arg("--with-filename")
         .arg("--line-number")
         .arg("--color=never")
@@ -833,8 +868,8 @@ async fn prepare_grep(
         Ok(c) => c,
         Err(e) => {
             return Ok(GrepStep::Early(GrepSearchOutput {
-                stdout: Vec::new(),
-                stderr: format!("Error calling tool: {}", e).into_bytes(),
+                stdout: format!("Failed to start ripgrep: {e}").into_bytes(),
+                stderr: e.to_string().into_bytes(),
                 exit_code: -1,
                 match_count: 0,
                 file_matches: Vec::new(),
@@ -843,7 +878,7 @@ async fn prepare_grep(
     };
 
     // Take pipes so child remains accessible for cleanup on timeout.
-    let stdout_pipe = child.stdout.take();
+    let stdout_pipe = child.stdout.take().map(SearchReader::new);
     let stderr_pipe = child.stderr.take();
 
     // Resolve truncation settings from tool-specific Params (static config; no
@@ -932,7 +967,10 @@ fn accept_rg_stdout_chunk(
 /// Read `rg` stdout until EOF or a hard stop (byte cap / effective head_limit lines). Callers should kill the child
 /// when the returned truncated flag is set so `rg` does not keep walking the tree. When the line budget is filled
 /// exactly and the next read is EOF, `truncated` is **false** (exact fit). If more bytes remain after the budget, true.
-async fn read_rg_stdout_capped(mut stdout_pipe: ChildStdout, max_lines: usize) -> (Vec<u8>, bool) {
+async fn read_rg_stdout_capped(
+    stdout_pipe: &mut SearchReader<ChildStdout>,
+    max_lines: usize,
+) -> (Vec<u8>, bool) {
     let mut buf = Vec::with_capacity(MAX_STDOUT_BYTES.min(65_536));
     let mut complete_lines = 0usize;
     let mut truncated = false;
@@ -1012,9 +1050,7 @@ fn finalize_grep(
     let stderr = String::from_utf8_lossy(&stderr_buf);
 
     // Handle exit codes.
-    if (exit_code == 1 && stdout.is_empty())
-        || (exit_code == 2 && stderr.contains("No files were searched"))
-    {
+    if exit_code == 1 && stdout.is_empty() {
         let result = format!(
             "<workspace_result workspace_path=\"{}\">\nNo matches found\n</workspace_result>",
             config.cwd_display
@@ -1029,10 +1065,14 @@ fn finalize_grep(
     }
 
     if exit_code == 2 {
-        let error_msg = format!(
-            "Error calling tool: {} (exit 2, root: {})",
-            stderr, config.cwd_display
-        );
+        let error_msg = if stderr.contains("No files were searched") {
+            "No files were searched. Check the search path, glob, file type and ignore rules before retrying.".to_owned()
+        } else {
+            format!(
+                "Error calling tool: {} (exit 2, root: {})",
+                stderr, config.cwd_display
+            )
+        };
         return GrepSearchOutput {
             stdout: error_msg.into_bytes(),
             stderr: stderr_buf,
@@ -1573,13 +1613,13 @@ mod tests {
     }
 
     #[test]
-    fn grep_search_input_schema_omits_output_mode() {
+    fn grep_search_input_schema_includes_output_mode() {
         let schema = crate::registry::types::generate_schema::<GrepSearchInput>();
         let props = schema
             .get("properties")
             .and_then(|p| p.as_object())
             .expect("schema has properties");
-        assert!(!props.contains_key("output_mode"));
+        assert!(props.contains_key("output_mode"));
     }
 
     #[test]
@@ -1736,6 +1776,37 @@ mod tests {
             !rendered.contains("'type'") && !rendered.contains("'glob'"),
             "canonical search param names must not remain after rename:\n{rendered}"
         );
+    }
+
+    #[tokio::test]
+    async fn tool_grep_distinguishes_no_files_invalid_regex_and_no_matches() {
+        let tmp = TempDir::new().unwrap();
+        let java = tmp.path().join("项目 src");
+        fs::create_dir(&java).unwrap();
+        fs::write(java.join("Foo.java"), "String planTemplateCode;\n").unwrap();
+        let mut resources = Resources::new();
+        resources.insert(Cwd(tmp.path().to_path_buf()));
+        let shared = resources.into_shared();
+        let mut input = make_grep_input("planTemplateCode|otherName");
+        input.path = Some(java.display().to_string());
+        input.glob = Some("*.java".into());
+        input.output_mode = Some(OutputMode::FilesWithMatches);
+        let run = |args| xai_tool_runtime::Tool::run(&GrepTool, test_ctx(shared.clone()), args);
+        let out = run(input.clone()).await.unwrap();
+        assert_eq!(out.match_count, 1);
+        assert!(String::from_utf8_lossy(&out.stdout).contains("Foo.java"));
+        input.pattern = "missing".into();
+        let out = run(input.clone()).await.unwrap();
+        assert_eq!(out.exit_code, 1);
+        assert!(String::from_utf8_lossy(&out.stdout).contains("No matches found"));
+        input.glob = Some("*.xyz".into());
+        let out = run(input.clone()).await.unwrap();
+        assert_eq!(out.exit_code, 2);
+        assert!(String::from_utf8_lossy(&out.stdout).contains("No files were searched"));
+        input.pattern = "[".into();
+        let out = run(input).await.unwrap();
+        assert_eq!(out.exit_code, 2);
+        assert!(String::from_utf8_lossy(&out.stdout).contains("regex"));
     }
 
     #[tokio::test]

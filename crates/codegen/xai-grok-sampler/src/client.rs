@@ -504,6 +504,31 @@ fn auth_rejected(message: String, sent_bearer: Option<&str>) -> SamplingError {
 // SamplingClient
 // =============================================================================
 
+// Kimi rejects forced tool choice with thinking enabled (including its
+// provider default). Preserve the tool constraint for this request only.
+fn apply_kimi_tool_choice(request: &mut messages::MessagesRequest) {
+    if !matches!(
+        request.tool_choice,
+        Some(messages::ToolChoiceParam::Any | messages::ToolChoiceParam::Tool { .. })
+    ) {
+        return;
+    }
+    let model = request.model.to_ascii_lowercase();
+    if !model
+        .split(['/', ':', '-'])
+        .any(|part| matches!(part, "kimi" | "moonshot"))
+    {
+        return;
+    }
+    request.thinking = Some(messages::ThinkingConfig::Disabled);
+    if let Some(config) = request.output_config.as_mut() {
+        config.effort = None;
+        if config.format.is_none() {
+            request.output_config = None;
+        }
+    }
+}
+
 impl SamplingClient {
     /// Uses an identity-specific client for configured mTLS; otherwise grabs the process-wide shared client.
     /// This does not perform any network I/O.
@@ -1627,11 +1652,15 @@ impl SamplingClient {
             request.inner.model = self.defaults.model.clone();
         }
 
+        apply_kimi_tool_choice(&mut request.inner);
+
         if request.inner.max_tokens == 0 {
-            request.inner.max_tokens = self
-                .defaults
-                .max_completion_tokens
-                .unwrap_or(ANTHROPIC_DEFAULT_MAX_TOKENS);
+            request.inner.max_tokens = self.defaults.max_completion_tokens.unwrap_or_else(|| {
+                match request.inner.model.as_str() {
+                    "kimi-for-coding" | "self-kimi-2" => 32_768,
+                    _ => ANTHROPIC_DEFAULT_MAX_TOKENS,
+                }
+            });
         }
 
         if request.inner.temperature.is_none() {
@@ -2247,6 +2276,38 @@ fn stream_collect_error(info: SamplingErrorInfo) -> SamplingError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kimi_forced_tools_only_disable_thinking_on_the_wire_for_forced_calls() {
+        for (model, choice, disabled) in [
+            (
+                "kimi-for-coding",
+                serde_json::json!({"type":"tool","name":"read_file"}),
+                true,
+            ),
+            ("self-kimi-2", serde_json::json!({"type":"any"}), true),
+            ("kimi-for-coding", serde_json::json!({"type":"auto"}), false),
+            (
+                "claude",
+                serde_json::json!({"type":"tool","name":"read_file"}),
+                false,
+            ),
+        ] {
+            let mut req: messages::MessagesRequest = serde_json::from_value(serde_json::json!({
+                "model":model, "messages":[], "max_tokens":1000, "tool_choice":choice,
+                "thinking":{"type":"adaptive"}, "output_config":{"effort":"high"}
+            }))
+            .unwrap();
+            apply_kimi_tool_choice(&mut req);
+            let wire = serde_json::to_value(req).unwrap();
+            assert_eq!(wire["tool_choice"], choice);
+            assert_eq!(
+                wire["thinking"]["type"],
+                if disabled { "disabled" } else { "adaptive" }
+            );
+            assert_eq!(wire.get("output_config").is_none(), disabled);
+        }
+    }
 
     fn nth<T>(xs: &[T], i: usize) -> &T {
         let Some(x) = xs.get(i) else {

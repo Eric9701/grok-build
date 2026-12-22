@@ -49,7 +49,7 @@ pub(super) async fn mcp_server_dispatchable(
         return false;
     }
     let ready = match client {
-        Some(client) => client.is_ready().await,
+        Some(client) => client.tools_available().await,
         None => false,
     };
     ready || auth_required || settled

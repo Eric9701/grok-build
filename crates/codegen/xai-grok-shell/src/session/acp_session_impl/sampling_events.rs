@@ -294,6 +294,34 @@ impl SessionActor {
                 })
                 .await;
             }
+            SamplingEvent::DiscardedUsage {
+                model_id,
+                usage,
+                duration_ms,
+                cost_usd_ticks,
+                ..
+            } => {
+                // Account spend once, including failed attempts, without treating
+                // discarded output as part of the next request's context.
+                if let Some(u) = usage {
+                    self.tool_context
+                        .record_task_model_output(u64::from(u.completion_tokens));
+                    self.signals_handle()
+                        .record_token_usage(u.completion_tokens, u.reasoning_tokens);
+                    self.chat_state_handle.record_model_call_usage(
+                        model_id,
+                        u,
+                        Some(duration_ms),
+                        cost_usd_ticks,
+                    );
+                } else {
+                    self.chat_state_handle
+                        .mark_usage_incomplete_nowait(true, true);
+                    if self.tool_context.task_output_token_budget.is_some() {
+                        self.tool_context.fail_task_output_usage_closed();
+                    }
+                }
+            }
             SamplingEvent::DoomLoopSignals {
                 request_id,
                 triggers,

@@ -120,6 +120,7 @@ mod tests {
             (ToolKind::Edit, "search_replace"),
             (ToolKind::Execute, "run_terminal_command"),
             (ToolKind::Search, "grep"),
+            (ToolKind::Glob, "glob"),
             (ToolKind::List, "list_dir"),
             (ToolKind::Plan, "todo_write"),
             (ToolKind::Skill, "skill"),
@@ -679,8 +680,8 @@ mod tests {
             "interactive prompt must name project-local .atlas/config.toml"
         );
         assert!(
-            !prompt.contains("~/.atlas/docs/user-guide/"),
-            "interactive prompt must not send the agent to ~/.atlas/docs"
+            !prompt.contains("~/.grok/docs/user-guide/"),
+            "interactive prompt must not point to the legacy user guide"
         );
         assert!(
             !prompt.contains(".grok/"),
@@ -735,12 +736,25 @@ mod tests {
     }
 
     #[test]
+    fn batch_search_guidance_requires_both_tools() {
+        let placeholders = default_placeholders();
+        let prompt = render_base(&default_renderer(), &placeholders);
+        assert!(prompt.contains("Use glob with multiple filename patterns"));
+        let renderer = TemplateRenderer::new(
+            HashMap::from([(ToolKind::Search, "grep".to_string())]),
+            HashMap::new(),
+        );
+        assert!(!render_base(&renderer, &placeholders).contains("<code_search>"));
+    }
+
+    #[test]
     fn test_combination_sweep_no_unresolved_variables() {
         let optional = [
             ToolKind::Read,
             ToolKind::Edit,
             ToolKind::Execute,
             ToolKind::Search,
+            ToolKind::Glob,
             ToolKind::List,
             ToolKind::Plan,
             ToolKind::Skill,

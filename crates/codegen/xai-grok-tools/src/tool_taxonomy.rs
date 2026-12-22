@@ -40,7 +40,7 @@ impl ToolKind {
             ToolKind::Write => "Write",
             ToolKind::Move => "Move",
             ToolKind::ListDir => "List Files",
-            ToolKind::List => "List Files",
+            ToolKind::List | ToolKind::Glob => "List Files",
             ToolKind::Search => "Search",
             ToolKind::Lsp => "Code Intelligence",
             ToolKind::Execute => "Run Command",
@@ -82,6 +82,7 @@ impl ToolKind {
             | ToolKind::Search
             | ToolKind::Lsp
             | ToolKind::ListDir
+            | ToolKind::Glob
             | ToolKind::List
             | ToolKind::MemorySearch
             | ToolKind::MemoryGet

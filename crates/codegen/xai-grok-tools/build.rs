@@ -260,12 +260,10 @@ fn bundle_rg() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    // Skip auto-bundling on Windows: ripgrep ships .zip on Windows (not .tar.gz) and we have no zip-extraction path. Returning here BEFORE
-    // emitting `cargo:rustc-cfg=bundle_rg` keeps include_bytes! macros gated on cfg(bundle_rg) compiled-out, so the runtime falls back to `rg` on
-    // PATH. Users install ripgrep separately (winget / scoop). An explicit GROK_TOOLS_BUNDLE_RG_PATH still bundles regardless of target.
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
     if target_os == "windows" && path_override.is_none() {
-        return Ok(());
+        return bundle_windows_rg(&gen_dir, &target_arch);
     }
 
     // Expose cfg so the crate can include the bundled bytes.
@@ -274,6 +272,7 @@ fn bundle_rg() -> Result<(), Box<dyn std::error::Error>> {
 
     // If a local rg binary is provided, copy it directly (skips target check).
     if let Some(path) = path_override {
+        println!("cargo:rerun-if-changed={path}");
         let dest = gen_dir.join(format!("rg-{}-override.bin", RG_VER));
         println!("cargo:rustc-env=GROK_TOOLS_RG_TARGET=override");
         let _ = fs::remove_file(&dest);
@@ -288,7 +287,6 @@ fn bundle_rg() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // Determine supported ripgrep asset triple for auto-download.
-    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
     let asset_triple = match (target_os.as_str(), target_arch.as_str()) {
         ("macos", "aarch64") => "aarch64-apple-darwin",
         ("macos", "x86_64") => "x86_64-apple-darwin",
@@ -357,5 +355,65 @@ fn bundle_rg() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     compress_and_pin(&dest, "RG")?;
+    Ok(())
+}
+
+/// Windows releases use ZIP archives. Verify the published asset digest before
+/// extracting just rg.exe. Offline builds can still supply GROK_TOOLS_BUNDLE_RG_PATH.
+fn bundle_windows_rg(dir: &std::path::Path, arch: &str) -> Result<(), Box<dyn std::error::Error>> {
+    use sha2::Digest as _;
+    let (target, digest) = match (RG_VER, arch) {
+        ("15.0.0", "x86_64") => (
+            "x86_64-pc-windows-msvc",
+            "21a98bf42c4da97ca543c010e764cc6dec8b9b7538d05f8d21874016385e0860",
+        ),
+        ("15.0.0", "aarch64") => (
+            "aarch64-pc-windows-msvc",
+            "572709c8770cb7f9385d725cb06d2bcd9537ec24d4dd17b1be1d65a876f8b591",
+        ),
+        ("15.0.0", "x86") => (
+            "i686-pc-windows-msvc",
+            "acb9918e9f3a88bd171143d663ffb12e8ab765b48bb449f8e7d8f1c7c1bd8311",
+        ),
+        _ => {
+            return Err(format!(
+                "No pinned ripgrep {RG_VER} for Windows {arch}. Set GROK_TOOLS_BUNDLE_RG_PATH."
+            )
+            .into());
+        }
+    };
+    let name = format!("ripgrep-{RG_VER}-{target}");
+    let url =
+        format!("https://github.com/BurntSushi/ripgrep/releases/download/{RG_VER}/{name}.zip");
+    let cached = dir.join(format!("{name}.zip"));
+    let verified = |bytes: &[u8]| hex_encode(&sha2::Sha256::digest(bytes)) == digest;
+    let bytes = if let Ok(bytes) = fs::read(&cached)
+        && verified(&bytes)
+    {
+        bytes
+    } else {
+        let bytes = reqwest::blocking::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(30))
+            .timeout(std::time::Duration::from_secs(600))
+            .build()?
+            .get(&url)
+            .send()
+            .and_then(reqwest::blocking::Response::error_for_status)
+            .and_then(reqwest::blocking::Response::bytes)
+            .map_err(|err| format!("Failed to download {url}: {err:?}. Set GROK_TOOLS_BUNDLE_RG_PATH for offline builds."))?;
+        if !verified(&bytes) {
+            return Err(format!("Unexpected SHA-256 for {url}").into());
+        }
+        fs::write(cached, &bytes)?;
+        bytes.to_vec()
+    };
+    let mut archive = zip::ZipArchive::new(io::Cursor::new(bytes))?;
+    let mut exe = archive.by_name(&format!("{name}/rg.exe"))?;
+    let dest = dir.join(format!("rg-{RG_VER}-{target}.bin"));
+    io::copy(&mut exe, &mut fs::File::create(&dest)?)?;
+    compress_and_pin(&dest, "RG")?;
+    println!("cargo:rustc-cfg=bundle_rg");
+    println!("cargo:rustc-env=GROK_TOOLS_RG_VER={RG_VER}");
+    println!("cargo:rustc-env=GROK_TOOLS_RG_TARGET={target}");
     Ok(())
 }

@@ -326,6 +326,7 @@ impl SubagentCapabilityModeExt for SubagentCapabilityMode {
             Self::ReadOnly => &[
                 ToolKind::Read,
                 ToolKind::ListDir,
+                ToolKind::Glob,
                 ToolKind::List,
                 ToolKind::Search,
                 ToolKind::Lsp,
@@ -345,6 +346,7 @@ impl SubagentCapabilityModeExt for SubagentCapabilityMode {
             Self::ReadWrite => &[
                 ToolKind::Read,
                 ToolKind::ListDir,
+                ToolKind::Glob,
                 ToolKind::List,
                 ToolKind::Search,
                 ToolKind::Lsp,
@@ -374,6 +376,7 @@ impl SubagentCapabilityModeExt for SubagentCapabilityMode {
             Self::Execute => &[
                 ToolKind::Read,
                 ToolKind::ListDir,
+                ToolKind::Glob,
                 ToolKind::List,
                 ToolKind::Search,
                 ToolKind::Lsp,
@@ -395,6 +398,7 @@ impl SubagentCapabilityModeExt for SubagentCapabilityMode {
             Self::All => &[
                 ToolKind::Read,
                 ToolKind::ListDir,
+                ToolKind::Glob,
                 ToolKind::List,
                 ToolKind::Search,
                 ToolKind::Lsp,

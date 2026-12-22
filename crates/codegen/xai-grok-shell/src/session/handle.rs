@@ -528,6 +528,16 @@ impl SessionHandle {
     pub(crate) fn set_client_hooks(&self, hooks: crate::extensions::hooks::ClientHooks) {
         let _ = self.cmd_tx.send(SessionCommand::SetClientHooks { hooks });
     }
+    pub(crate) async fn get_mcp_runtime(
+        &self,
+    ) -> Option<Vec<xai_grok_mcp::servers::McpRuntimeRow>> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(SessionCommand::GetMcpRuntime { respond_to: tx })
+            .ok()?;
+        rx.await.ok()
+    }
+
     pub(crate) async fn get_mcp_status(&self) -> crate::extensions::mcp::McpStatusSnapshot {
         let (tx, rx) = oneshot::channel();
         if self

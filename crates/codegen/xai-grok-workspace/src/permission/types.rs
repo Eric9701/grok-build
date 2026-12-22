@@ -261,6 +261,7 @@ impl From<&xai_grok_tools::types::ToolInput> for AccessKind {
             ToolInput::CodexListDir(l) => AccessKind::Read(Some(l.dir_path.clone())),
             ToolInput::MemoryGet(m) => AccessKind::Read(Some(m.path.clone())),
             ToolInput::Lsp(l) => AccessKind::Read(l.file_path.clone()),
+            ToolInput::Glob(g) => AccessKind::Read(g.path.clone()),
             ToolInput::Grep(g) => AccessKind::Grep {
                 path: g.path.clone(),
                 glob: g.glob.clone(),

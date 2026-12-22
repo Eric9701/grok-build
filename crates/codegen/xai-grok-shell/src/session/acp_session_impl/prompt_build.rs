@@ -710,7 +710,7 @@ impl SessionActor {
         };
         let mut ready_clients = Vec::with_capacity(clients.len());
         for (name, client) in clients {
-            if client.is_ready().await {
+            if client.tools_available().await {
                 ready_clients.push((name, client));
             }
         }

@@ -587,7 +587,7 @@ pub enum LengthVerdict {
 impl LengthPolicy {
     /// The fail-vs-salvage decision for a completed response, including the `Length` stop-reason check.
     /// The xAI server never emits a completed `tool_calls` entry for a truncated call.
-    /// ChatCompletions and Responses rewrite Length-with-tools to `ToolCalls` at the stream layer, so those never reach it.
+    /// Chat Completions and Responses preserve Length for cut arguments and promote complete batches to ToolCalls.
     pub fn verdict(self, response: &ConversationResponse) -> LengthVerdict {
         if response.stop_reason != Some(StopReason::Length) {
             return LengthVerdict::Pass;

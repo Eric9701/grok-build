@@ -1359,6 +1359,9 @@ ${%- endif %}
 ${%- if not has_unix_utilities %}
   - The Unix utilities `grep`, `head`, `tail`, `sed`, `awk`, and `find` are NOT available in this shell. Use the dedicated tools instead.
   - Do not use Select-String, Get-Content, or rg to search or read source files. Use the grep tool for content search and read_file for a known file, once, over the relevant range. Do not run the same search twice.
+${%- if tools.by_kind.glob %}
+  - Use ${{ tools.by_kind.glob }} with several patterns in one call for filenames. Avoid repeated Get-ChildItem -Recurse scans. For a failed search, check the directory and filters first.
+${%- endif %}
 ${%- endif %}"#
     }
 
@@ -1375,6 +1378,9 @@ ${%- endif %}
 ${%- if not has_unix_utilities %}
   - The Unix utilities `grep`, `head`, `tail`, `sed`, `awk`, and `find` are NOT available in this shell. Use the dedicated tools instead.
   - Do not use Select-String, Get-Content, or rg to search or read source files. Use the grep tool for content search and read_file for a known file, once, over the relevant range. Do not run the same search twice.
+${%- if tools.by_kind.glob %}
+  - Use ${{ tools.by_kind.glob }} with several patterns in one call for filenames. Avoid repeated Get-ChildItem -Recurse scans. For a failed search, check the directory and filters first.
+${%- endif %}
 ${%- endif %}"#
     }
 

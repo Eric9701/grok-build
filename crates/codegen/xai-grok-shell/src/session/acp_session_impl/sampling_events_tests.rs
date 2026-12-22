@@ -11,6 +11,71 @@ fn own_request(actor: &SessionActor, request_id: &xai_grok_sampler::RequestId) {
     );
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn discarded_usage_is_charged_without_advancing_context() {
+    use xai_grok_sampler::{RequestId, SamplingEvent};
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let fixture = make_replay_send_update_fixture().await;
+            let actor = Arc::new(fixture.actor);
+            let req = RequestId::random();
+            own_request(&actor, &req);
+            let chat = &actor.chat_state_handle;
+            let before = chat.get_total_tokens().await;
+            let previous = chat.get_last_turn_usage().await;
+            let spend = chat
+                .try_get_session_usage()
+                .await
+                .unwrap()
+                .totals
+                .output_tokens;
+            actor
+                .handle_sampling_event(SamplingEvent::DiscardedUsage {
+                    request_id: req.clone(),
+                    model_id: Some("kimi-for-coding".into()),
+                    usage: Some(xai_grok_sampling_types::TokenUsage {
+                        prompt_tokens: 202624,
+                        completion_tokens: 128000,
+                        total_tokens: 330624,
+                        ..Default::default()
+                    }),
+                    cost_usd_ticks: None,
+                    duration_ms: 572027,
+                })
+                .await;
+            let prompt = chat.try_get_prompt_usage().await.unwrap().unwrap();
+            assert_eq!(prompt.totals.output_tokens, 128000);
+            assert_eq!(
+                chat.try_get_session_usage()
+                    .await
+                    .unwrap()
+                    .totals
+                    .output_tokens,
+                spend + 128000
+            );
+            assert_eq!(chat.get_total_tokens().await, before);
+            assert_eq!(chat.get_last_turn_usage().await, previous);
+            actor
+                .handle_sampling_event(SamplingEvent::DiscardedUsage {
+                    request_id: req,
+                    model_id: None,
+                    usage: None,
+                    cost_usd_ticks: None,
+                    duration_ms: 1,
+                })
+                .await;
+            assert!(
+                chat.try_get_prompt_usage()
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .incomplete
+            );
+            assert!(chat.try_get_session_usage().await.unwrap().incomplete);
+        })
+        .await;
+}
+
 // ── StreamingTurnCapture tests ─────────────────────────────────.
 // The out-of-band per-turn capture covers the "user cancelled mid-reasoning" and "model burned the context window in reasoning tokens" cases.
 // It is deliberately NOT pushed into `chat_state`, so the model never sees the partial on later turns.

@@ -1522,10 +1522,19 @@ impl SessionActor {
     }
     pub(crate) async fn prepare_tool_call(
         &self,
-        call: crate::sampling::types::ToolCallResponse,
+        mut call: crate::sampling::types::ToolCallResponse,
         deferred_followups: &mut Vec<ConversationItem>,
         requested_model: Option<&str>,
     ) -> Result<Result<PreparedToolCall, ToolLoop>, acp::Error> {
+        if let Some((canonical, arguments)) = self
+            .tool_bridge_handle()
+            .toolset()
+            .normalize_model_tool_call(&call.function.name, &call.function.arguments)
+        {
+            tracing::info!(original = %call.function.name, canonical, "normalized model tool name");
+            call.function.name = canonical.to_owned();
+            call.function.arguments = arguments;
+        }
         let tool_call_id = acp::ToolCallId::new(Arc::from(call.id.clone()));
         let model_id = crate::session::telemetry::requested_model_snapshot(requested_model);
         let model_id_str = model_id.as_deref().unwrap_or("");
@@ -2192,6 +2201,7 @@ impl SessionActor {
                         | ToolKind::Search
                         | ToolKind::Lsp
                         | ToolKind::ListDir
+                        | ToolKind::Glob
                         | ToolKind::List
                         | ToolKind::MemorySearch
                         | ToolKind::MemoryGet
@@ -2477,6 +2487,7 @@ impl SessionActor {
                 Vec::new(),
                 Vec::new(),
             ),
+            ToolInput::Glob(g) => (g.patterns.join(", "), acp::ToolKind::Search, vec![], vec![]),
             ToolInput::Grep(gs) => (gs.pattern.clone(), acp::ToolKind::Search, vec![], vec![]),
             ToolInput::WebSearch(ws) => (
                 format!("Web search: \"{}\"", ws.query),

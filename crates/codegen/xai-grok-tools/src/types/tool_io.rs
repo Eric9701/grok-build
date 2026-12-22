@@ -57,6 +57,7 @@ pub enum ToolInput {
     ReadFile(ReadFileInput),
     SearchReplace(SearchReplaceInput),
     Bash(BashToolInput),
+    Glob(crate::implementations::grok_build::glob::GlobInput),
     Grep(GrepSearchInput),
     ListDir(ListDirInput),
     TodoWrite(TodoWriteInput),

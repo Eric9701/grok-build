@@ -67,6 +67,7 @@ pub enum ToolKind {
     Write,
     Move,
     Search,
+    Glob,
     Lsp,
     Execute,
     Plan,

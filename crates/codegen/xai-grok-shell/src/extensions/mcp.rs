@@ -27,6 +27,7 @@ pub mod mcp_methods {
     /// Shared prefix that routes every MCP ext method to this module's dispatcher.
     pub const PREFIX: &str = "x.ai/mcp/";
 
+    pub const RUNTIME: &str = "x.ai/mcp/runtime";
     pub const LIST: &str = "x.ai/mcp/list";
     pub const READ_RESOURCE: &str = "x.ai/mcp/read_resource";
     pub const AUTH_STATUS: &str = "x.ai/mcp/auth_status";
@@ -314,6 +315,7 @@ pub async fn notify_servers_updated(
 /// A stray inbound reverse call is therefore never misrouted to the forward `handle_call`.
 #[derive(Debug, PartialEq, Eq)]
 enum McpRoute {
+    Runtime,
     List,
     Call,
     ReadResource,
@@ -328,6 +330,7 @@ enum McpRoute {
 
 fn route_mcp_method(method: &str) -> Option<McpRoute> {
     Some(match method {
+        mcp_methods::RUNTIME => McpRoute::Runtime,
         mcp_methods::LIST => McpRoute::List,
         wire::MCP_CALL => McpRoute::Call,
         mcp_methods::READ_RESOURCE => McpRoute::ReadResource,
@@ -345,6 +348,24 @@ fn route_mcp_method(method: &str) -> Option<McpRoute> {
 #[tracing::instrument(skip_all, fields(method = %args.method))]
 pub async fn handle(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult {
     match route_mcp_method(args.method.as_ref()) {
+        Some(McpRoute::Runtime) => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct RuntimeRequest {
+                session_id: String,
+            }
+            let req = parse_params::<RuntimeRequest>(args)?;
+            let handle = agent
+                .get_session_handle(&acp::SessionId::new(req.session_id.clone()))
+                .ok_or_else(|| acp::Error::invalid_params().data("session not found"))?;
+            let rows = handle
+                .get_mcp_runtime()
+                .await
+                .ok_or_else(|| acp::Error::internal_error().data("session closed"))?;
+            to_ext_response(Ok(serde_json::json!({
+                "sessionId": req.session_id, "servers": rows
+            })))
+        }
         Some(McpRoute::List) => handle_list(agent, args).await,
         Some(McpRoute::Call) => handle_call(agent, args).await,
         Some(McpRoute::ReadResource) => handle_read_resource(agent, args).await,
@@ -647,12 +668,20 @@ pub(crate) async fn build_mcp_status(
         let name = client.server_name().to_string();
         let prefix = format!("{}{}", name, MCP_TOOL_NAME_DELIMITER);
 
-        let healthy = client.is_healthy().await;
+        let deferred = client.is_deferred().await;
+        let healthy = deferred || client.is_healthy().await;
         if let Some(ew) = event_writer {
             ew.emit(xai_grok_session_events::Event::McpHealthCheck {
                 server_name: name.clone(),
                 healthy,
-                client_state: Some(if healthy { "ready" } else { "unavailable" }.to_string()),
+                client_state: Some(
+                    match (deferred, healthy) {
+                        (true, _) => "deferred",
+                        (_, true) => "ready",
+                        _ => "unavailable",
+                    }
+                    .to_owned(),
+                ),
             });
         }
         // A server whose background init failed (a handshake or `tools/list` error, or a timeout) is reported as Unavailable even when the

@@ -630,6 +630,10 @@ pub enum SessionCommand {
     GetMcpStatus {
         respond_to: oneshot::Sender<crate::extensions::mcp::McpStatusSnapshot>,
     },
+    /// Read only live client counters, without loading config or initializing tools.
+    GetMcpRuntime {
+        respond_to: oneshot::Sender<Vec<xai_grok_mcp::servers::McpRuntimeRow>>,
+    },
     GetManagedGatewayDisabledTools {
         respond_to:
             oneshot::Sender<std::collections::HashMap<String, std::collections::HashSet<String>>>,

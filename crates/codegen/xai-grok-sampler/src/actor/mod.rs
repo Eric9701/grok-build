@@ -3,6 +3,7 @@
 
 pub(crate) mod request_metadata;
 pub(crate) mod request_task;
+mod tool_arguments;
 pub(crate) mod state;
 
 use tokio::sync::mpsc;

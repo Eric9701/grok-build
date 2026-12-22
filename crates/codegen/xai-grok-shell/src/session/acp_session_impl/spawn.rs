@@ -2303,9 +2303,13 @@ pub(crate) async fn spawn_session_actor(
                     !ext_req.session_id.is_empty(),
                     "ask_user_question reverse-request must carry a non-empty sessionId (design §5.4)"
                 );
+                let mut params = serde_json::to_value(&ext_req).expect("serializable question");
+                if let Some(deadline) = request.expires_at_ms {
+                    params["expiresAtMs"] = serde_json::json!(deadline);
+                }
                 let ext_request = agent_client_protocol::ExtRequest::new(
                     "x.ai/ask_user_question",
-                    serde_json::value::to_raw_value(&ext_req)
+                    serde_json::value::to_raw_value(&params)
                         .expect("AskUserQuestionExtRequest serialization should not fail")
                         .into(),
                 );

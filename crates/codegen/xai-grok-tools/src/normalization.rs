@@ -82,6 +82,10 @@ pub fn canonical_input(input: &ToolInput) -> Option<serde_json::Value> {
         ToolInput::SearchReplace(s) => obj([(field::PATH, req(&s.file_path))]),
         ToolInput::Write(w) => obj([(field::PATH, req(&w.file_path))]),
         ToolInput::ListDir(l) => obj([(field::DIRECTORY, req(&l.target_directory))]),
+        ToolInput::Glob(g) => obj([
+            (field::PATTERN, req(&g.patterns.join(", "))),
+            (field::PATH, opt(g.path.as_ref())),
+        ]),
         ToolInput::Grep(g) => obj([
             (field::PATTERN, req(&g.pattern)),
             (field::PATH, opt(g.path.as_ref())),

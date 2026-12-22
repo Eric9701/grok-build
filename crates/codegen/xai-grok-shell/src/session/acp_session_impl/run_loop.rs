@@ -1792,6 +1792,13 @@ pub(super) async fn run_session(
                         SessionCommand::SetClientHooks { hooks } => {
                             *session.client_hooks.borrow_mut() = hooks;
                         }
+                        SessionCommand::GetMcpRuntime { respond_to } => {
+                            let state = session.mcp_state.clone();
+                            tokio::task::spawn_local(async move {
+                                let rows = xai_grok_mcp::servers::McpState::runtime_snapshot(&state).await;
+                                let _ = respond_to.send(rows);
+                            });
+                        }
                         SessionCommand::GetMcpStatus { respond_to } => {
                             let mcp_state = session.mcp_state.clone();
                             let tool_bridge = session.agent.borrow().tool_bridge().clone();

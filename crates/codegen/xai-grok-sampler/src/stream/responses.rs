@@ -688,18 +688,12 @@ pub(crate) fn stream_responses_tracked<'a>(
                 None
             };
 
-        // NOTE: tool calls win even over an Incomplete status, the opposite precedence from the Messages backend
-        // On the Messages backend Length wins, so the `LengthPolicy` gate can refuse a possibly argument-truncated trailing call
-        // The difference is deliberate; don't "fix" it here
-        let (stop_reason, raw_stop_reason) = if has_tool_calls {
-            if matches!(incomplete_classification, Some((StopReason::Length, _))) {
-                tracing::warn!(
-                    request_id = %request_id,
-                    "tool calls mask a length-truncated response; arguments may be truncated"
-                );
-            }
-            // Keep the pair coherent: a tool-bearing turn reports ToolCalls with no raw length reason (the warn above is the truncation signal)
-            // That preserves the headless output's `tool_use`
+        // A complete batch may still run after a length stop. Preserve a
+        // length cut if any argument is incomplete, matching Chat Completions.
+        let cut_tool = matches!(incomplete_classification, Some((StopReason::Length, _)))
+            && items.iter().any(|item| matches!(item, ConversationItem::Assistant(a)
+                if a.tool_calls.iter().any(super::cut_arguments)));
+        let (stop_reason, raw_stop_reason) = if has_tool_calls && !cut_tool {
             (Some(StopReason::ToolCalls), None)
         } else {
             match status {
@@ -1039,43 +1033,47 @@ mod tests {
     }
 
     /// Pins the precedence where tool calls beat an Incomplete status.
-    /// A truncated response that still carries a function call reports ToolCalls, not Length.
-    /// The pair stays coherent: no raw length reason rides along, so the headless output keeps reporting `tool_use` for tool-bearing turns.
+    /// Complete tool batches retain ToolCalls precedence. A cut argument keeps the length reason.
     #[tokio::test]
-    async fn incomplete_with_tool_calls_maps_to_tool_calls() {
-        let mut response = build_response(rs_types::Status::Incomplete);
-        response.incomplete_details = Some(rs_types::IncompleteDetails {
-            reason: "max_output_tokens".into(),
-        });
-        response.output = vec![rs_types::OutputItem::FunctionCall(
-            rs_types::FunctionToolCall {
-                arguments: "{\"x\":1".into(),
-                call_id: "call_1".into(),
-                name: "do_thing".into(),
-                id: None,
-                status: None,
-            },
-        )];
-        let event =
-            rs::ResponseStreamEvent::ResponseIncomplete(rs_types::ResponseIncompleteEvent {
-                response,
-                sequence_number: 0,
+    async fn only_complete_tool_calls_override_incomplete_length() {
+        for (args, stop, raw_reason) in [
+            ("{\"x\":1", StopReason::Length, Some("max_tokens")),
+            ("{\"x\":1}", StopReason::ToolCalls, None),
+        ] {
+            let mut response = build_response(rs_types::Status::Incomplete);
+            response.incomplete_details = Some(rs_types::IncompleteDetails {
+                reason: "max_output_tokens".into(),
             });
-        let raw = stream::iter(vec![Ok(event)]).boxed();
-        let events = collect(stream_responses(
-            raw,
-            None,
-            rid(),
-            Duration::from_secs(60),
-            None,
-        ))
-        .await;
-        match events.last().unwrap() {
-            SamplingEvent::Completed { response, .. } => {
-                assert_eq!(response.stop_reason, Some(StopReason::ToolCalls));
-                assert_eq!(response.raw_stop_reason, None);
+            response.output = vec![rs_types::OutputItem::FunctionCall(
+                rs_types::FunctionToolCall {
+                    arguments: args.into(),
+                    call_id: "call_1".into(),
+                    name: "do_thing".into(),
+                    id: None,
+                    status: None,
+                },
+            )];
+            let event =
+                rs::ResponseStreamEvent::ResponseIncomplete(rs_types::ResponseIncompleteEvent {
+                    response,
+                    sequence_number: 0,
+                });
+            let raw = stream::iter(vec![Ok(event)]).boxed();
+            let events = collect(stream_responses(
+                raw,
+                None,
+                rid(),
+                Duration::from_secs(60),
+                None,
+            ))
+            .await;
+            match events.last().unwrap() {
+                SamplingEvent::Completed { response, .. } => {
+                    assert_eq!(response.stop_reason, Some(stop));
+                    assert_eq!(response.raw_stop_reason.as_deref(), raw_reason);
+                }
+                other => panic!("expected Completed, got {other:?}"),
             }
-            other => panic!("expected Completed, got {other:?}"),
         }
     }
 

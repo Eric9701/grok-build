@@ -13996,6 +13996,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "url",
+ "uuid",
  "webbrowser",
  "which",
  "xai-computer-hub-sdk",

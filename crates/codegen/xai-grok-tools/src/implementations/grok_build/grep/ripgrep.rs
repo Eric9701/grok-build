@@ -14,16 +14,15 @@ const RG_BYTES: &[u8] = include_bytes!(concat!(
 
 #[cfg(bundle_rg)]
 fn resolve_bundled_rg() -> Result<Option<PathBuf>, crate::util::vendor::InstallError> {
-    crate::util::vendor::resolve(
-        concat!(
-            "rg-",
-            env!("GROK_TOOLS_RG_VER"),
-            "-",
-            env!("GROK_TOOLS_RG_TARGET")
-        ),
-        RG_BYTES,
-        env!("GROK_TOOLS_RG_SHA256"),
-    )
+    let name = concat!(
+        "rg-",
+        env!("GROK_TOOLS_RG_VER"),
+        "-",
+        env!("GROK_TOOLS_RG_TARGET")
+    );
+    #[cfg(windows)]
+    let name = &format!("{name}.exe");
+    crate::util::vendor::resolve(name, RG_BYTES, env!("GROK_TOOLS_RG_SHA256"))
 }
 
 pub fn rg_path() -> Result<PathBuf, ToolError> {

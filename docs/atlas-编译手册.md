@@ -87,7 +87,7 @@ $env:PROTOC = "E:\work\mygit\architechure\grok-build\bin\protoc-win64\bin\protoc
 
 把路径换成你的仓库根目录。也可写进用户环境变量，避免每次开终端都设。
 
-Windows Release **不会**自动下载 ripgrep（无 zip 解压路径），运行时用 PATH 上的 `rg`。需要捆绑时再设 `GROK_TOOLS_BUNDLE_RG_PATH` 指向本地 `rg.exe`。
+Windows Release 构建会下载对应架构的 ripgrep 15.0.0，核验 ZIP 的 SHA-256 后打包 rg.exe。离线构建请在运行 Cargo 前将 `GROK_TOOLS_BUNDLE_RG_PATH` 指向目标架构的本地 rg.exe。Debug 默认使用 PATH 中的 rg。
 
 ### 3.2 编译 CLI
 
@@ -375,7 +375,7 @@ cargo build -p xai-grok-pager-bin --release
 
 Windows Release 默认跳过自动下载，一般无此问题。
 
-`GROK_TOOLS_BUNDLE_RG_PATH` 只在 **release** 且非 Windows 自动打包时必需；`cargo check` / debug 不会去拉 rg。
+`GROK_TOOLS_BUNDLE_RG_PATH` 可用于各平台离线打包；`cargo check` / debug 不会去拉 rg。
 
 ---
 
