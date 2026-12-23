@@ -47,9 +47,8 @@ jobs:
             os: macos
             arch: aarch64
             ext: ""
-          # Intel 标准机原生编 x86_64。不用 arm64 交叉，也不用 *-large（larger runner）。
-          # macos-15-intel 计划可用到 2027-08；也可显式换 macos-26-intel。
-          - runner: macos-15-intel
+          # 在同一款 ARM64 Runner 上交叉编译 Intel Mac 产物。
+          - runner: macos-latest
             triple: x86_64-apple-darwin
             os: macos
             arch: x86_64
@@ -78,9 +77,9 @@ jobs:
           # 不传 rustflags，避免盖掉 .cargo/config.toml 里分 target 的链接参数。
           cache: true
 
-      - name: Add musl target
-        if: matrix.triple == 'x86_64-unknown-linux-musl'
-        run: rustup target add x86_64-unknown-linux-musl
+      - name: Add cross-compilation target
+        if: matrix.triple == 'x86_64-unknown-linux-musl' || matrix.triple == 'x86_64-apple-darwin'
+        run: rustup target add ${{ matrix.triple }}
 
       - name: Linux packages
         if: matrix.os == 'linux'
@@ -124,6 +123,10 @@ jobs:
       - name: Build
         shell: bash
         run: cargo build -p xai-grok-pager-bin --release --target ${{ matrix.triple }}
+
+      - name: Verify macOS x64 binary
+        if: matrix.triple == 'x86_64-apple-darwin'
+        run: lipo target/${{ matrix.triple }}/release/xai-grok-pager -verify_arch x86_64
 
       - name: Name the artifact
         shell: bash
