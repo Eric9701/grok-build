@@ -6,6 +6,7 @@ edition.workspace = true
 description = "Local-filesystem event source: single causal stream of semantic FsEvents"
 
 [dependencies]
+xai-dirs = { workspace = true }
 dunce = { workspace = true }
 notify = "8"
 notify-debouncer-full = "0.5"

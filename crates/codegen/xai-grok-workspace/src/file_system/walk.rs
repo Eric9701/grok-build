@@ -72,9 +72,13 @@ pub(super) fn walk_fs_entries(
         .git_exclude(opts.respect_git_ignore)
         .hidden(!opts.include_hidden)
         .overrides(overrides);
-    if let Some(canonical_root) = opts.confine_to_canonical_root {
-        builder.filter_entry(move |dent| symlink_stays_in_root(dent.path(), &canonical_root));
-    }
+    builder.filter_entry(move |dent| {
+        !xai_dirs::skip_media_path(dent.path())
+            && opts
+                .confine_to_canonical_root
+                .as_deref()
+                .is_none_or(|root| symlink_stays_in_root(dent.path(), root))
+    });
 
     let mut entries: Vec<RawFsEntry> = Vec::new();
     let mut hit_cap = false;

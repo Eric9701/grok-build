@@ -135,6 +135,7 @@ pub(crate) fn ignore_walker(root: &Path, max_depth: Option<usize>) -> ignore::Wa
 /// watch cannot leave the workspace.
 fn configured_walker(root: &Path) -> WalkBuilder {
     let mut walker = WalkBuilder::new(root);
+    walker.filter_entry(|entry| !xai_dirs::skip_media_path(entry.path()));
     walker
         .hidden(false)
         .git_ignore(true)
@@ -171,7 +172,7 @@ pub(crate) fn select_top_level_watch_dirs_capped(
             continue;
         }
         // Fan-out arms a recursive child watch, so there is no deeper prune.
-        if skip_selection(path) {
+        if xai_dirs::skip_media_path(path) || skip_selection(path) {
             continue;
         }
         if passes_custom_globs(path, custom_ignore, custom_include) {
@@ -199,7 +200,7 @@ pub(crate) fn pruning_walker(
             return true;
         }
         let path = entry.path();
-        if skip_selection(path) {
+        if xai_dirs::skip_media_path(path) || skip_selection(path) {
             return false;
         }
         passes_custom_globs(path, &custom_ignore, &custom_include)

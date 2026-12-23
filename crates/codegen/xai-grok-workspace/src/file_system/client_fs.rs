@@ -910,6 +910,9 @@ pub(crate) fn remove_orphaned_staging(root: &Path, is_live: &dyn Fn(&str) -> boo
         .follow_links(false)
         .same_file_system(true)
         .filter_entry(|entry| {
+            if xai_dirs::skip_media_path(entry.path()) {
+                return false;
+            }
             let is_dir = entry.file_type().is_some_and(|t| t.is_dir());
             let skipped = entry
                 .file_name()

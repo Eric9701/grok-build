@@ -280,6 +280,7 @@ impl DirNode {
 /// Shared `WalkBuilder` for seed and deep walk (same `RespectGitignore` flags).
 fn list_dir_walk_builder(root: &Path, respect_gitignore: bool) -> ignore::WalkBuilder {
     let mut builder = ignore::WalkBuilder::new(root);
+    builder.filter_entry(|entry| !xai_dirs::skip_media_path(entry.path()));
     builder
         .standard_filters(true)
         .git_ignore(respect_gitignore)

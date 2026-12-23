@@ -116,6 +116,7 @@ fn collect_all_contents(
     );
 
     let walker = WalkBuilder::new(root)
+        .filter_entry(|entry| !xai_dirs::skip_media_path(entry.path()))
         .max_depth(Some(max_depth + 1)) // +1 because depth 0 is root itself
         .follow_links(false)
         .same_file_system(true)

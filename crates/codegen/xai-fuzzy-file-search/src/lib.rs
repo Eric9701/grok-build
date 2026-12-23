@@ -292,6 +292,7 @@ impl FuzzyFileMatcher {
     /// ignores it and spawns no threads.
     fn base_walker(&self) -> WalkBuilder {
         let mut builder = WalkBuilder::new(&self.root);
+        builder.filter_entry(|entry| !xai_dirs::skip_media_path(entry.path()));
         builder
             .threads(NUM_IGNORE_THREADS)
             .follow_links(false)

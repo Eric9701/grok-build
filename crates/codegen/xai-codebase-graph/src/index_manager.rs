@@ -1331,6 +1331,7 @@ fn background_index_refresh(
     let registry = crate::languages::LanguageRegistry::new();
 
     let new_files: Vec<String> = ignore::WalkBuilder::new(&root_path)
+        .filter_entry(|entry| !xai_dirs::skip_media_path(entry.path()))
         .hidden(true) // Skip hidden files/dirs
         .git_ignore(true) // Respect .gitignore
         .git_global(true)

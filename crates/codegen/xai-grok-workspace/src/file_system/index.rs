@@ -509,6 +509,7 @@ impl FileIndex {
         let root_canonical = dunce::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
 
         let mut builder = WalkBuilder::new(&root_canonical);
+        builder.filter_entry(|entry| !xai_dirs::skip_media_path(entry.path()));
         builder
             .follow_links(false)
             .git_ignore(options.respect_gitignore)

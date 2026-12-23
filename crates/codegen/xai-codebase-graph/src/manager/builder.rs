@@ -209,6 +209,7 @@ impl IndexBuilder {
         let files = Mutex::new(Vec::with_capacity(50000));
 
         let walker = WalkBuilder::new(root_path)
+            .filter_entry(|entry| !xai_dirs::skip_media_path(entry.path()))
             .hidden(self.skip_hidden)
             .git_ignore(self.respect_gitignore)
             .git_global(self.respect_gitignore)

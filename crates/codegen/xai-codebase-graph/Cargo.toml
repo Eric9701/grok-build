@@ -21,6 +21,7 @@ name = "bench_file_listing"
 path = "src/bin/bench_file_listing.rs"
 
 [dependencies]
+xai-dirs = { workspace = true }
 # Path utilities
 dunce = { workspace = true }
 xai-grok-paths = { path = "../xai-grok-paths" }

@@ -13335,6 +13335,7 @@ dependencies = [
  "tree-sitter-python",
  "tree-sitter-rust",
  "tree-sitter-typescript",
+ "xai-dirs",
  "xai-grok-paths",
 ]
 
@@ -13545,6 +13546,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "xai-dirs",
  "xai-tracing-macros",
 ]
 
@@ -13558,6 +13560,7 @@ dependencies = [
  "serde",
  "tempfile",
  "tracing",
+ "xai-dirs",
  "xai-tty-utils",
 ]
 
