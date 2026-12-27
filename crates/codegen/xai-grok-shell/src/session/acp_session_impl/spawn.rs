@@ -678,6 +678,8 @@ pub(crate) async fn spawn_session_actor(
         xai_grok_tools::reminders::task_completion::TaskCompletionReservations::default();
     let task_wake_suppressed =
         xai_grok_tools::reminders::task_completion::TaskWakeSuppressed::default();
+    // A cloned context must not share search grants with another session.
+    tool_context.search_scope = Default::default();
     tool_context.task_completion_reservations = Some(task_completion_reservations.clone());
     tool_context.task_wake_suppressed = Some(task_wake_suppressed.clone());
     let synthetic_trace_tx_shared: std::sync::Arc<

@@ -1593,3 +1593,25 @@ async fn human_reparented_nested_child_is_addressable_from_spawner_and_root() {
         response_outcome(foreign).await
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn cancelled_long_wait_reaped_within_one_slice_without_waking_peer() {
+    let (mut actor, _tx, admissions, _rx) = fixture();
+    insert_child(&mut actor, admissions, "child", "parent");
+    let mut receivers = Vec::new();
+    for _ in 0..2 {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        actor.handle_query("child".into(), Some("parent".into()), true, Some(3_600_000), tx);
+        receivers.push(rx);
+    }
+    drop(receivers.pop());
+    let slice = std::time::Duration::from_secs(60);
+    assert_eq!(actor.next_deadline(), Some(tokio::time::Instant::now() + slice));
+    tokio::time::advance(slice).await;
+    actor.process_deadlines();
+    assert_eq!(actor.waiters["child"].len(), 1);
+    assert!(matches!(
+        receivers[0].try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    ));
+}

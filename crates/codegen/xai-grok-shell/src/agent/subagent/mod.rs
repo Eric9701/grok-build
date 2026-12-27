@@ -2029,6 +2029,7 @@ fn goal_tick_cmd_tx(
         None
     }
 }
+mod progress_log;
 /// Spawn a background task that periodically emits `SubagentProgress` notifications on the parent session's notification channel. The publisher samples the child's `SessionSignalsHandle` every [`PROGRESS_PUBLISH_INTERVAL`].
 /// It stops automatically when `cancel_token` is cancelled (subagent completion/cancellation).
 /// When `parent_cmd_tx` is `Some`, each tick also goes to the parent `SessionActor` so goal mode can advance its live subagent token accounting. The actor's `SubagentProgress` arm never persists these ticks. Notifications are **not** persisted to JSONL; they are transient UI hints, not authoritative lifecycle events.
@@ -2043,10 +2044,12 @@ pub(crate) fn spawn_progress_publisher(
     started_at: std::time::Instant,
     cancel_token: tokio_util::sync::CancellationToken,
     parent_cmd_tx: Option<mpsc::UnboundedSender<SessionCommand>>,
+    progress_dir: Option<std::path::PathBuf>,
 ) -> tokio_util::task::AbortOnDropHandle<()> {
     tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
         let mut interval = tokio::time::interval(PROGRESS_PUBLISH_INTERVAL);
         interval.tick().await;
+        let mut progress_log = progress_dir.map(progress_log::ProgressLog::new);
         let mut last_signature: ProgressSignature = (0, 0, 0, 0, 0);
         let mut last_emit_at = tokio::time::Instant::now();
         let heartbeat_max = tokio::time::Duration::from_secs(8);
@@ -2073,6 +2076,9 @@ pub(crate) fn spawn_progress_publisher(
             last_signature = sig;
             last_emit_at = tokio::time::Instant::now();
             let duration_ms = started_at.elapsed().as_millis() as u64;
+            if let Some(log) = &mut progress_log {
+                log.sample(duration_ms, sig, signals.tool_failure_count, &signals.tools_used);
+            }
             let update = SessionUpdate::SubagentProgress {
                 subagent_id: subagent_id.clone(),
                 attempt_id: attempt_id.clone(),

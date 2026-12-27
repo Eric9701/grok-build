@@ -243,7 +243,8 @@ impl crate::types::tool_metadata::ToolMetadata for GrepTool {
 - Full regex syntax, so escape literal special characters: `functionCall\(`, or `interface\{\}` to find interface{} in Go.
 - Pass ${{ params.search.pattern }} as a raw regex string — no surrounding quotes.
 - Combine related symbols in one regex (Foo|Bar) and use files_with_matches to locate files before reading specific ranges. Narrow path to the relevant source tree.
-- If no files were searched or a search failed, check path and filters before retrying. Avoid repeated recursive PowerShell scans.
+- Stay in the current project unless the user names a specific external path. Referencing a file does not include its directory. Never enumerate the parent to discover other projects.
+- If a symbol is absent, try related fields, accessors or API routes locally. After a timeout, narrow to a subdirectory or file. Avoid repeated recursive PowerShell scans.
 - Respects .gitignore unless you pass a broad glob like '--glob *'.
 - Only filter by '${{ params.search.type }}' or '${{ params.search.glob }}' when you are sure of the file type; import paths may not match source file types (.js vs .ts).
 - Output is ripgrep-style: ':' marks match lines, '-' marks context lines, grouped by file. Large results are capped and report "at least" counts.

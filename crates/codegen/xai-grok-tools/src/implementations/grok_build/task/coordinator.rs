@@ -1618,6 +1618,14 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
                 (!self.queued.is_empty()).then(|| self.last_queued_reap + QUEUED_REAP_INTERVAL),
             )
             .chain(
+                // Keep one completion subscription across slices. Returning a
+                // running snapshot here would wake the model every minute and
+                // race the async completion notification between subscriptions.
+                (!self.waiters.is_empty()).then(|| {
+                    self.last_queued_reap + std::time::Duration::from_secs(60)
+                }),
+            )
+            .chain(
                 self.waiters
                     .values()
                     .flatten()
@@ -1630,6 +1638,12 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
 
     fn reap_abandoned_callers(&mut self) {
         self.last_queued_reap = tokio::time::Instant::now();
+        // A cancelled wait (including wait-any losers) must not hold a
+        // one-hour sender or interfere with delivery to other subscribers.
+        self.waiters.retain(|_, waiters| {
+            waiters.retain(|w| !w.respond_to.is_closed());
+            !waiters.is_empty()
+        });
         for child in self.pending.values_mut() {
             background_if_caller_gone(child);
         }

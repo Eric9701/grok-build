@@ -14,6 +14,7 @@ mod prompter;
 pub mod reasons;
 pub mod resolution;
 pub mod rules;
+pub mod search_scope;
 mod shell_access;
 mod state;
 pub mod types;

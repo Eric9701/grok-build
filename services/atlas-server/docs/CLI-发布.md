@@ -212,6 +212,7 @@ AtlasBuddy 桌面端自带更新器，不签名。客户端把 CLI 镜像地址�
 
 ## 推荐发布 checklist
 
+- [ ] 发布前用候选版本跑完[文件检索回归 S01–S16](../../../repro/search-regression/README.md)，保留版本、会话 ID 和 CSV 结果。Windows 覆盖无系统 rg 的环境。
 - [ ] 确认二进制 `--version` 与 `-Version` 一致
 - [ ] 对目标通道执行 `publish-release.ps1` 或 `publish-release.sh`（每个平台各一次）
 - [ ] `GET /cli/{channel}` 返回正确版本号

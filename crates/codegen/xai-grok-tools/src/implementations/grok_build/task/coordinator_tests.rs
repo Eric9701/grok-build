@@ -835,7 +835,7 @@ async fn hand_off_takes_awaited_foreground_reply_before_caller_drops() {
     harness.actor.abort();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn live_blocking_waiter_suppresses_async_surface() {
     let mut harness = harness(false, std::time::Duration::from_secs(60));
     let spawn = tokio::spawn({
@@ -845,9 +845,17 @@ async fn live_blocking_waiter_suppresses_async_surface() {
     tokio::task::yield_now().await;
     let wait = tokio::spawn({
         let backend = harness.backend.clone();
-        async move { backend.query("waited", true, Some(60_000)).await }
+        async move { backend.query("waited", true, Some(3_600_000)).await }
     });
     tokio::task::yield_now().await;
+    // Replay the reported wait. A slice boundary must not advance the
+    // parent or orphan the child. Completion wins before the total timeout.
+    for _ in 0..59 {
+        tokio::time::advance(std::time::Duration::from_secs(60)).await;
+        tokio::task::yield_now().await;
+        assert!(!wait.is_finished());
+    }
+    tokio::time::advance(std::time::Duration::from_secs(29)).await;
     let _ = harness.finish.send(());
 
     assert!(wait.await.unwrap().unwrap().status.is_terminal());

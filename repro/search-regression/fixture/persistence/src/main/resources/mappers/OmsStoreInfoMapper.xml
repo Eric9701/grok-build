@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mapper namespace="demo.OmsStoreInfoMapper">
+    <select id="querySphStoreInfo" resultType="demo.SystemSphStoreInfoEntity">
+        SELECT brand_code AS brandCode, store_code AS storeCode
+        FROM store_info
+        WHERE brand_code = #{brandCode}
+          AND active = 1
+        ORDER BY store_code
+    </select>
+</mapper>

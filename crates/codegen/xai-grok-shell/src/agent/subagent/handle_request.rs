@@ -1933,6 +1933,7 @@ pub(crate) async fn run_shell_child(
         start,
         cancel_token.clone(),
         goal_tick_cmd_tx(ctx.goal_enabled, ctx.parent_cmd_tx.as_ref()),
+        Some(subagent_meta_dir.clone()),
     );
     spawn_timer.record(
         SubagentSpawnPhase::ReadyToFirstTurn,

@@ -3286,6 +3286,7 @@ async fn progress_publisher_delivers_ticks_to_parent_cmd_channel() {
                 std::time::Instant::now(),
                 cancel.clone(),
                 Some(cmd_tx),
+                None,
             );
             let cmd = tokio::time::timeout(
                     std::time::Duration::from_secs(30),

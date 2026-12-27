@@ -629,6 +629,22 @@ impl SessionActor {
             }
             acc
         });
+        // Capture human path mentions before slash expansion, hooks and tool results.
+        // Runtime continuations and model-authored subagent prompts cannot add roots.
+        use xai_grok_workspace::permission::search_scope::SearchScope;
+        *self.tool_context.search_scope.lock() =
+            if policy.authority.is_human_intent() && !self.startup_hints.is_subagent {
+                SearchScope::new(&original_prompt_text).with_referenced_files(
+                    prompt_blocks.iter().filter_map(|block| {
+                        let acp::ContentBlock::ResourceLink(link) = block else {
+                            return None;
+                        };
+                        url::Url::parse(&link.uri).ok()?.to_file_path().ok()
+                    }),
+                )
+            } else {
+                SearchScope::default()
+            };
         let mut otel_command_name: Option<String> = None;
         let (resolved, slash_skills, workflow_registry) = match policy.slash {
             SlashAuthority::HumanCatalog => {
@@ -2897,6 +2913,7 @@ impl SessionActor {
         self.record_turn_model().await;
         let mut metrics_drop_guard = TurnMetrics::new();
         let mut turn_tools_called: Vec<String> = Vec::new();
+        let mut child_checkpoint_sent = false;
         let mut tool_turn_count: usize = 1;
         let mut loop_index: u32 = 0;
         let mut logical_call = None;
@@ -4082,6 +4099,17 @@ impl SessionActor {
                 return Ok(TurnOutcome::MaxTurnsReached { limit });
             }
             tool_turn_count = next_turn;
+            // Use the child turn's own count. Root inference totals can include
+            // siblings, retries and earlier turns. No extra sampling step.
+            if self.startup_hints.is_subagent
+                && !child_checkpoint_sent
+                && turn_tools_called.len() >= 128
+                && self.pending_interjections.is_empty()
+            {
+                child_checkpoint_sent = true;
+                call.protection("subagent_progress_checkpoint");
+                self.push_system_reminder("This delegated task has used at least 128 tool calls. Check the deliverable against the request now. Finish with the narrowest remaining verification. If a baseline failure keeps recurring, record the exact blocker and partial results for the parent instead of retrying unchanged commands. Continue when you have a concrete next step.");
+            }
             // Pair the whole batch and honor the explicit limit before any
             // backoff or remediation. A new instruction invalidates the run.
             use xai_grok_tools::implementations::grok_build::progress::Action;

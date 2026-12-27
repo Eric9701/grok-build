@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mapper namespace="orders.OmsStoreInfoMapper">
+    <select id="querySphStoreInfo" resultType="map">
+        SELECT brand_code, store_code
+        FROM order_store_snapshot
+        WHERE brand_code = #{brandCode}
+        ORDER BY store_code
+        LIMIT #{pageSize} OFFSET #{offset}
+    </select>
+</mapper>

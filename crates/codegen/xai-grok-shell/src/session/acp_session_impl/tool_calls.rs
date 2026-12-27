@@ -1798,6 +1798,21 @@ impl SessionActor {
             }
         }
         let access_kind = access_kind_for_resolved_tool(&resolved_tool_name, &tool_input);
+        // Check the final (possibly hook-rewritten) input before any permission fast path.
+        let search_scope = self.tool_context.search_scope.lock().clone();
+        if let Err(reason) = search_scope
+            .check(
+                std::path::Path::new(self.session_info.cwd.as_str()),
+                self.display_cwd.get().map(std::path::Path::new),
+                &tool_input,
+            )
+            .await
+        {
+            tracing::info!(tool = %call.function.name, call_id = %call.id, reason, "search scope denied");
+            self.handle_tool_not_executed(&call.id, &tool_call_id, reason.to_owned())
+                .await?;
+            return Ok(Err(ToolLoop::Continue));
+        }
         let plan_gate = plan_mode_edit_gate(&self.plan_mode.lock(), &tool_input, &access_kind);
         if plan_gate != PlanEditGate::Allow {
             xai_grok_telemetry::event_span!(
@@ -3130,6 +3145,16 @@ impl SessionActor {
             model_output_override,
         } = args;
         let (mut result, mut tool_layer_images) = drained.into_parts();
+        if let ToolsToolOutput::GrepSearch(out) = &result.output
+            && out.exit_code == -1
+            && String::from_utf8_lossy(&out.stdout).contains("Ripgrep search timed out")
+        {
+            self.tool_context.search_scope.lock().record_timeout(
+                std::path::Path::new(self.session_info.cwd.as_str()),
+                self.display_cwd.get().map(std::path::Path::new),
+                tool_parsed_args.get("path").and_then(serde_json::Value::as_str),
+            );
+        }
         let consumed_ids =
             xai_grok_tools::reminders::task_completion::consumed_completion_ids(&result.output);
         if !consumed_ids.is_empty() {

@@ -197,6 +197,7 @@ pub struct ToolContext {
     /// `hunk_tracker_handle` is then a `noop()` and the fs-notify loop skips forwarding to avoid per-event cost.
     pub hunk_tracking_enabled: bool,
     pub prompt_index: Arc<tokio::sync::Mutex<usize>>,
+    pub(crate) search_scope: Arc<parking_lot::Mutex<xai_grok_workspace::permission::search_scope::SearchScope>>,
     /// Lock-free mirror of `prompt_index`, read synchronously to attribute an active message to its parent prompt.
     pub(crate) active_message_parent_prompt_index: Arc<std::sync::atomic::AtomicUsize>,
     /// Top-level sessions start at 0; child sessions are parent_depth + 1.
@@ -329,6 +330,7 @@ impl ToolContext {
             hunk_tracker_handle,
             hunk_tracking_enabled: true,
             prompt_index: Arc::new(tokio::sync::Mutex::new(0)),
+            search_scope: Default::default(),
             active_message_parent_prompt_index: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             subagent_depth: 0,
             subagent_event_tx: None,
@@ -423,6 +425,7 @@ mod tests {
                 hunk_tracker_handle: HunkTrackerHandle::noop(),
                 hunk_tracking_enabled: true,
                 prompt_index: Arc::new(tokio::sync::Mutex::new(0)),
+                search_scope: Default::default(),
                 active_message_parent_prompt_index: Arc::new(std::sync::atomic::AtomicUsize::new(
                     0,
                 )),

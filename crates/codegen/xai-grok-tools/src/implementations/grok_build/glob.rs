@@ -37,7 +37,7 @@ impl ToolMetadata for GlobTool {
         ToolNamespace::GrokBuild
     }
     fn description_template(&self) -> &str {
-        r#"Find files by name in one directory traversal. Batch patterns like ["**/Foo.java", "**/Bar.java"] in one call instead of recursive shell searches. Paths use / in patterns. Respects ignore rules and skips hidden files. For file contents use the content search tool."#
+        r#"Find files by name in one directory traversal. Batch patterns like ["**/Foo.java", "**/Bar.java"] in one call instead of recursive shell searches. Stay in the project or a directory explicitly named by the user. An external file reference does not include its directory. Paths use / in patterns. Respects ignore rules and skips hidden files. For file contents use the content search tool."#
     }
 }
 

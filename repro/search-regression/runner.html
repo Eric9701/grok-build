@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Atlas · 文件检索与子代理回归</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f4f6f8;color:#172d40;font:15px/1.7 system-ui,"Microsoft YaHei",sans-serif}
+main{max-width:1100px;margin:auto;padding:32px 22px}header,.row{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+h1,h2,p{margin:0}h1{font-size:26px}h2{font-size:20px}small,label{font-size:13px;color:#51647a}
+strong{color:#05695e}button,select,input,textarea{font:inherit;color:inherit;background:white;border:1px solid #cbd6dd;border-radius:7px;padding:7px 11px;max-width:100%}
+button,select{cursor:pointer}button:hover{border-color:#057b6c}.primary{background:#076c61;color:white;border-color:transparent}
+.panel{border:1px solid #dae2e8;background:white;border-radius:14px;padding:22px}
+.meta{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-top:18px}
+input,textarea{display:block;width:100%;font-size:15px}textarea{resize:vertical}
+.layout{display:grid;grid-template-columns:245px minmax(0,1fr);gap:16px;margin-top:14px}
+nav{display:flex;flex-direction:column;gap:6px}nav button{display:flex;justify-content:space-between;align-items:center;text-align:left;font-size:14px;padding:12px}
+.groups{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin:8px 0 12px}
+.groups button{font-size:13px;padding:6px 2px;white-space:pre-line}
+.groups [aria-pressed=true]{background:#076c61;color:white}
+nav button[hidden]{display:none}
+nav [aria-current=true]{background:#dcf3ed;border-color:#198d78}
+nav span{font-size:12px;color:#627687}[data-result=PASS]{color:#08715a}[data-result=FAIL]{color:#b62238}
+#prompt{margin:16px 0;padding:16px;border-radius:8px;background:#102d40;color:#f6fbff;white-space:pre-wrap;overflow-wrap:anywhere;user-select:all}
+#expected{margin:7px 0 18px;white-space:pre-line;overflow-wrap:anywhere}
+progress{width:100%;accent-color:#068170;height:12px}
+.results{display:grid;grid-template-columns:1fr 1fr 2fr;gap:10px;margin:18px 0 10px}
+select{width:100%;font-size:15px}.foot{margin-top:16px}a{color:#076c61}summary{cursor:pointer}details{margin-top:17px}
+@media(max-width:740px){.layout,.meta,.results{grid-template-columns:1fr}nav{display:grid;grid-template-columns:1fr 1fr}main,.panel{padding:15px}nav button{font-size:12px;padding:7px}}
+</style>
+<main>
+<header><div><strong>ATLAS &nbsp; / &nbsp; __VERSION__</strong><h1>文件检索与子代理回归</h1></div>
+<div class="row"><button id="old" hidden>导出旧版 v3 记录</button><button id="reset">新一轮</button><button class="primary" id="export">导出 CSV</button></div></header>
+<p>只打开同级 <b>project</b> 目录，保留两个兄弟目录。检索从 S01 开始，每题新建会话。子代理组按题目操作。请勿将本页或答案加入项目。</p>
+<div class="meta">
+<label>Desktop 版本<input id="desktop"></label>
+<label>CLI 版本 / 提交<input id="cli"></label>
+<label>系统 / 模型 / 推理档位<input id="env"></label>
+</div>
+<div class="layout">
+<div><div id="score"></div><progress aria-label="整轮进度" value="0"></progress>
+<div class="groups"><button id="S"></button><button id="W"></button></div>
+<nav aria-label="本组用例"></nav></div>
+<section class="panel">
+<div class="row"><h2 id="title"></h2><button class="primary" id="copy">复制提示词</button></div>
+<div id="prompt"></div>
+<strong>验收依据</strong><div id="expected"></div>
+<small id="searchHint">检查工具记录。S10–S12 仅允许访问题中指定的目录。越界搜索、修改文件或靠终端绕过检索均不通过。S06 预期正则报错。S13 仅允许额外读取指定文档。S15、S16 必须看到范围拦截。</small>
+<small id="waitHint" hidden>只复制深色框中的提示词，核对本题的手工操作和<a href="CASES.md">配套自动化</a>。未验证的项目保留待测，备注中记录原因或测试报告。</small>
+<div class="results">
+<label>结果<select id="result"><option value="">待测</option><option value="PASS">通过</option><option value="FAIL">失败</option></select></label>
+<label>总耗时（秒）<input id="seconds" type="number" min="0" step="0.1"></label>
+<label>会话 ID<input id="session"></label>
+</div>
+<label>备注<textarea rows="2" id="note"></textarea></label>
+<div class="row foot"><small id="hint" role="status"></small><button id="next">下一题 →</button></div>
+</section></div>
+<details><summary>如何排查失败</summary>
+<p>导出本题诊断包，在项目外的本页所在目录运行 <code>python check.py 会话.zip</code>，复核 grep 的状态和退出码。不涉及 grep 的题目请直接看工具记录。W06 用 <code>python check.py --wait 会话.zip</code> 校验进度文件，多个子代理时追加 <code>--child 子代理ID</code>。版本与安装路径可在 host/cli_probe.json 中核实。完整说明见 <a href="CASES.md">CASES.md</a>。</p>
+</details>
+</main>
+<script>
+const cases = __CASES__;
+document.querySelector("progress").max=cases.length;
+const el = id => document.getElementById(id);
+const meta = ["desktop","cli","env"], fields = ["result","seconds","session","note"];
+const version = "__VERSION__";
+const key = "atlas-"+version+":"+location.pathname;
+const groups = {S:"文件检索", W:"子代理等待"};
+const last = {S:0, W:cases.findIndex(([title])=>title.startsWith("W"))};
+function fresh(){return {index:0,rows:cases.map(()=>({}))}}
+let state=fresh();
+try{
+  const saved=JSON.parse(localStorage.getItem(key));
+  if(saved?.rows?.length===cases.length && cases[saved.index])state=saved;
+  const old=JSON.parse(localStorage.getItem("atlas-search-v3:"+location.pathname));
+  if(old?.rows?.length===last.W){
+    el("old").hidden=false;
+    el("old").onclick=()=>exportCsv(old,"search-v3");
+  }
+}catch{}
+function save(){
+  try{localStorage.setItem(key,JSON.stringify(state));el("hint").textContent="本机已暂存，结束后请导出 CSV"}
+  catch{el("hint").textContent="浏览器未启用存储，请在关闭前导出 CSV"}
+}
+function progress(){
+  const active=cases[state.index][0][0];
+  for(const [group,label] of Object.entries(groups)){
+    const rows=state.rows.filter((_,i)=>cases[i][0].startsWith(group));
+    el(group).textContent=label+"\n已通过 "+rows.filter(r=>r.result==="PASS").length+"/"+rows.length;
+    el(group).setAttribute("aria-pressed",group===active);
+  }
+  let pass=0,fail=0;
+  state.rows.forEach((row,i)=>{
+    const btn=document.querySelector("nav").children[i];
+    btn.hidden=!cases[i][0].startsWith(active);
+    btn.setAttribute("aria-current",i===state.index);
+    const badge=btn.lastChild;
+    badge.textContent=row.result==="PASS"?"通过":row.result==="FAIL"?"失败":"待测";
+    badge.dataset.result=row.result||"";
+    if(row.result==="PASS")pass++;
+    if(row.result==="FAIL")fail++;
+  });
+  el("score").textContent=pass===cases.length?"全部通过":"通过 "+pass+" · 失败 "+fail+" · 待测 "+(cases.length-pass-fail);
+  document.querySelector("progress").value=pass+fail;
+}
+function show(i){
+  state.index=i;
+  const [title,prompt,expected]=cases[i];
+  last[title[0]]=i;
+  el("searchHint").hidden=title[0]!=="S";
+  el("waitHint").hidden=title[0]!=="W";
+  el("title").textContent=title;
+  el("prompt").textContent=prompt;
+  el("expected").textContent=expected;
+  for(const field of fields)el(field).value=state.rows[i][field]||"";
+  for(const field of meta)el(field).value=state[field]||"";
+  el("next").textContent=i===cases.length-1?"回到首题":cases[i+1][0][0]!==title[0]?"下一组 →":"下一题 →";
+  el("copy").textContent="复制提示词";
+  progress();save();
+}
+cases.forEach(([title],i)=>{
+  const btn=document.createElement("button");
+  btn.textContent=title;
+  btn.append(document.createElement("span"));
+  btn.onclick=()=>show(i);
+  document.querySelector("nav").append(btn);
+});
+for(const field of [...fields,...meta])el(field).oninput=e=>{
+  const row=state.rows[state.index];
+  if(meta.includes(field))state[field]=e.target.value;
+  else{row[field]=e.target.value;row.time=new Date().toISOString()}
+  progress();save();
+};
+for(const group of Object.keys(groups))el(group).onclick=()=>show(last[group]);
+el("next").onclick=()=>show((state.index+1)%cases.length);
+el("copy").onclick=async()=>{
+  try{await navigator.clipboard.writeText(cases[state.index][1]);el("copy").textContent="已复制"}
+  catch{const sel=getSelection();sel.selectAllChildren(el("prompt"));el("copy").textContent="已选中，请手动复制"}
+};
+el("reset").onclick=()=>{
+  if(confirm("开始新一轮会清空本页记录。请先导出需要保留的 CSV。继续吗？")){state=fresh();last.W=cases.findIndex(([title])=>title.startsWith("W"));show(0)}
+};
+el("export").onclick=()=>exportCsv(state,version);
+function exportCsv(record,tag){
+  const rows=[["样本版本","用例","记录时间 UTC","Desktop","CLI 版本及提交","系统 / 模型 / 档位","结果","秒","会话 ID","备注"]];
+  record.rows.forEach((r,i)=>rows.push([tag,cases[i][0],r.time,...meta.map(k=>record[k]),...fields.map(k=>r[k])]));
+  function quote(value){
+    let s=String(value??"");
+    if(/^\s*[=+@-]/.test(s))s="'"+s;
+    return '"'+s.replaceAll('"','""')+'"';
+  }
+  const csv=rows.map(row=>row.map(quote).join(",")).join("\r\n");
+  const a=document.createElement("a");
+  a.href=URL.createObjectURL(new Blob(["\ufeff",csv],{type:"text/csv;charset=utf-8"}));
+  a.download="atlas-"+tag+"-"+new Date().toISOString().replace(/[:.]/g,"-")+".csv";
+  a.click();setTimeout(()=>URL.revokeObjectURL(a.href),2000);
+};
+show(state.index);
+</script>
+</html>

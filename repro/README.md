@@ -1,6 +1,8 @@
 # 可复现用例
 
-对应这次修的两个问题。在仓库根目录执行，先设置 `PROTOC`（Windows）：
+[Atlas 发版回归 S01–S16、W01–W06](search-regression/README.md) 包含独立测试项目生成器、文件检索与子代理等待测试页、CSV 记录和诊断包校验。
+
+以下两个历史用例在仓库根目录执行，先设置 `PROTOC`（Windows）：
 
 ```powershell
 $env:PROTOC = (Resolve-Path "bin/protoc-win64/bin/protoc.exe").Path
